@@ -1,0 +1,26 @@
+# Hasil build
+/build/
+*.apk
+*.aab
+*.dex
+*.class
+
+# Kunci tanda tangan — JANGAN pernah di-commit/dibagikan
+*.keystore
+*.jks
+keystore.properties
+
+# Dependensi biner yang diunduh build.sh dari Google Maven
+/libs/*.jar
+/libs/*.aar
+
+# Metadata sinkronisasi lokal
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
+
+# Editor / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

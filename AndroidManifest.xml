@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="id.multimuse.app">
+
+    <!-- INTERNET: WebView membuka situs resmi muse.ai untuk login di dalam
+         aplikasi + mengunduh berkas yang pengguna klik sendiri ke folder
+         Download/Multi Muse. ACCESS_NETWORK_STATE: mendeteksi VPN perangkat
+         aktif. Aplikasi ini TIDAK menyediakan VPN.
+         POST_NOTIFICATIONS: notifikasi progres/selesai unduhan (Android 13+,
+         diminta sopan sekali; ditolak pun unduhan tetap jalan).
+         WRITE_EXTERNAL_STORAGE hanya Android 9 ke bawah (maxSdk 28) untuk
+         menyimpan unduhan ke folder publik; Android 10+ memakai MediaStore
+         tanpa permission storage. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <application
+        android:label="Multi Muse"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="false"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|fontScale"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Layar login in-app (WebView profil terisolasi per slot).
+             configChanges agar rotasi tidak menghancurkan WebView/sesi. -->
+        <!-- content:// untuk berkas unduhan di Android 9 ke bawah saja;
+             Android 10+ memakai MediaStore. Tidak diekspor, hanya dibuka
+             lewat izin baca sementara (grantUriPermissions). -->
+        <provider
+            android:name=".DownloadFileProvider"
+            android:authorities="id.multimuse.app.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <activity
+            android:name=".LoginActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|fontScale"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>

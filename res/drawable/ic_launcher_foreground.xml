@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tiga lingkaran akun bertumpuk + huruf M sederhana: identitas Multi Muse. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#F59E0B"
+        android:pathData="M72,30 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0"/>
+    <path android:fillColor="#EF4444"
+        android:pathData="M36,74 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0"/>
+    <path android:fillColor="#14B8A6"
+        android:pathData="M54,52 m-21,0 a21,21 0 1,0 42,0 a21,21 0 1,0 -42,0"/>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M42,64 L42,40 L47,40 L54,53 L61,40 L66,40 L66,64 L60,64 L60,49 L54,60 L48,49 L48,64 Z"/>
+    <path android:fillColor="#22C55E"
+        android:pathData="M70,68 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0"/>
+</vector>

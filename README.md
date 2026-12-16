@@ -1,1 +1,173 @@
-# Multi-Muse-ai
+# Multi Muse
+
+**Semua akun Muse dalam satu tempat.** Multi Muse adalah aplikasi Android
+untuk mengelola banyak akun Muse dari satu perangkat: login dilakukan di
+dalam aplikasi ke situs resmi [muse.ai](https://muse.ai), setiap akun
+(slot) punya **sesi yang terpisah**, dan **jumlah slot tanpa batas** buatan.
+
+> **Disclaimer:** Multi Muse adalah proyek independen dan **bukan aplikasi
+> resmi Meta/Muse**, tidak berafiliasi dengan Meta. Aplikasi ini hanya
+> membuka situs resmi muse.ai di dalam WebView dengan profil sesi terpisah
+> per akun.
+
+**Versi:** 2.7 (versionCode 9) · **Package:** `id.multimuse.app` ·
+**Android:** 7.0+ (minSdk 24, targetSdk 35) · **Lisensi:** MIT
+
+## Download APK
+
+APK siap install tersedia di halaman
+[**Releases**](https://github.com/JaGir9/Multi-Muse-ai/releases):
+unduh `Multi-Muse-v2.7.apk`, buka berkasnya, lalu install (izinkan
+"install aplikasi tidak dikenal" bila Android memintanya). Update versi
+berikutnya tinggal install APK rilis terbaru menimpa yang lama — slot dan
+sesi login tetap terbawa, tanpa uninstall.
+
+APK rilis ditandatangani dengan keystore debug pengembang untuk instalasi
+manual (sideload), bukan rilis Play Store.
+
+## Fitur
+
+- **Login di dalam aplikasi, slot tersimpan setelah login.** Ketuk kartu
+  **Tambah** → layar login in-app (WebView ke muse.ai) dengan profil sesi
+  terisolasi untuk calon akun → login/daftar manual di halaman resmi →
+  ketuk **"Sudah login — simpan akun"** → isi nama/avatar/label → slot
+  tersimpan. Batal sebelum menyimpan = tidak ada slot dibuat dan sesi calon
+  dibersihkan.
+- **Sesi terisolasi per akun.** Memakai AndroidX WebKit multi-profile:
+  cookie dan data situs tiap slot benar-benar terpisah dan persisten,
+  jadi berpindah akun tidak saling menimpa sesi. Bila WebView perangkat
+  tidak mendukung multi-profile, aplikasi memperingatkan dengan jujur
+  sebelum login dimulai.
+- **Tanpa batas jumlah slot.** Batas praktisnya hanya ruang penyimpanan
+  perangkat.
+- **Ketuk lingkaran avatar = langsung membuka akun.** Ketuk badan kartu
+  (nama/status) memilih akun dan menampilkan panel detail/edit (ganti
+  nama, hapus, avatar, label/catatan, jadikan aktif/dipantau, batalkan
+  tanda login) tanpa menggeser posisi halaman.
+- **Geser urutan profil.** Tekan-tahan kartu lalu seret ke posisi lain —
+  kartu lain bergeser memberi ruang secara live, halaman ikut ter-scroll
+  di tepi, lepas untuk menaruh. Alternatif presisi: tombol **← Geser** /
+  **Geser →** di panel detail. Kartu Tambah selalu di akhir. Urutan
+  tersimpan persisten dan hanya mengubah posisi, bukan identitas/sesi akun.
+- **Ruang Perintah (tab Perintah).** Tulis perintah sekali (ada template
+  install/update/cek skill dari GitHub), pilih akun tujuan dan target chat
+  (chat baru = bawaan), lalu kirim berurutan: perintah tersalin ke
+  clipboard, akun berikutnya terbuka dengan banner pengingat, Anda menempel
+  dan mengirim sendiri. Papan antrean mencatat status tiap akun; laporan
+  yang Anda tempel kembali di-parse dari baris `STATUS: SELESAI` /
+  `STATUS: GAGAL — <alasan>`, dan yang gagal bisa diulangi tanpa
+  mengganggu yang selesai. **Aplikasi tidak mengirim atau membaca pesan
+  otomatis** — semua kirim dan cek dilakukan manual oleh pengguna.
+- **Unduhan tersimpan lokal.** Berkas yang Anda klik untuk diunduh di dalam
+  aplikasi (gambar, video, PDF, ZIP, APK, dll.) diunduh di dalam aplikasi
+  dengan sesi slot yang aktif dan disimpan ke folder publik
+  **`Download/Multi Muse`** (gambar/video juga muncul di Galeri). Ada
+  dialog konfirmasi nama/jenis/ukuran, notifikasi progres dengan aksi
+  **Buka file**, dan daftar **Unduhan** di tab Monitor. Nama berkas
+  disanitasi dan tidak pernah menimpa berkas lama diam-diam; APK hasil
+  unduhan tidak diinstall otomatis.
+- **Layar akun lega.** Bar atas dan bawah satu baris ramping, mode
+  **Layar Penuh** (bar aplikasi dan sistem hilang, pill melayang untuk
+  keluar, pilihan diingat), bar bawah sembunyi otomatis saat keyboard
+  tampil, dan window insets (status bar, navigation bar, cutout)
+  dihormati di portrait maupun landscape.
+- **Tab Monitor** — ringkasan lokal (total slot, jumlah bertanda login,
+  akun aktif, terakhir dibuka per akun) dan daftar Unduhan.
+- **Tab VPN** — mendeteksi apakah VPN perangkat sedang aktif dan membuka
+  pengaturan VPN Android. Aplikasi **tidak menyediakan VPN** dan tidak
+  mengubah IP.
+- **Tab Atur** — tema Gelap/Terang/Sistem, mode layar akun, reset data,
+  tentang dan batasan keamanan.
+- Layout responsif (portrait, landscape, tablet), target sentuh ≥48dp,
+  `contentDescription` untuk aksesibilitas.
+
+## Privasi & keamanan
+
+- Aplikasi **tidak membaca, mengisi, atau menyimpan password atau token**.
+  Anda mengetik kredensial sendiri hanya di halaman resmi muse.ai.
+- Semua data (daftar slot, label, riwayat Ruang Perintah, catatan unduhan)
+  tersimpan **lokal di perangkat**; sesi login disimpan WebView di profil
+  tiap slot. Tidak ada server, analitik, atau pelacakan dari aplikasi ini.
+- Cookie sesi hanya dipakai di memori sebagai header untuk unduhan HTTPS
+  yang Anda minta sendiri dari host asal; tidak disimpan, tidak dicatat ke
+  log, dan dibuang setelah unduhan selesai. Unduhan HTTP polos
+  diperingatkan dan tidak membawa cookie.
+- Status "Login" berdasarkan konfirmasi Anda setelah login di dalam
+  aplikasi, bukan pembacaan sesi asli oleh aplikasi.
+- User-agent WebView **tidak dipalsukan**. Tidak ada otomatisasi
+  login/pendaftaran, auto-relay antar-akun, proxy per akun, rotate token,
+  atau bypass limit/kuota.
+- Sebagian penyedia login (mis. Google) kadang menolak masuk dari WebView
+  aplikasi; tombol **Browser** di layar akun adalah jalan keluar (sesi
+  browser terpisah dari sesi di aplikasi).
+- Hapus slot / reset data membersihkan profil sesi slot terkait.
+
+## Permission
+
+| Permission | Kegunaan |
+| --- | --- |
+| `INTERNET` | WebView membuka muse.ai dan mengunduh berkas pilihan Anda |
+| `ACCESS_NETWORK_STATE` | Deteksi VPN perangkat |
+| `POST_NOTIFICATIONS` | Notifikasi progres/selesai unduhan (Android 13+) |
+| `WRITE_EXTERNAL_STORAGE` (maxSdk 28) | Hanya Android 9 ke bawah, untuk menyimpan unduhan ke `Download/Multi Muse` |
+
+## Build dari source
+
+Build manual tanpa Gradle (`aapt2 → javac → d8 → zipalign → apksigner`).
+Prasyarat: **JDK 17+** dan **Android SDK** dengan `platforms;android-35`
+serta `build-tools;35.0.0` (set `JAVA_HOME` dan `ANDROID_HOME` bila perlu),
+plus `curl`/`wget` untuk unduhan dependensi pertama kali.
+
+```bash
+git clone https://github.com/JaGir9/Multi-Muse-ai.git
+cd Multi-Muse-ai
+./build.sh                 # hasil: ./Multi-Muse.apk
+./build.sh /path/ke.apk    # atau tentukan path output
+```
+
+Satu-satunya dependensi adalah **AndroidX WebKit 1.12.1** (multi-profile
+WebView). Berkas binernya tidak disimpan di repo: `build.sh` mengunduh AAR
+resmi dari Google Maven, memverifikasi SHA-256-nya, lalu mengekstrak
+`classes.jar` ke `libs/` (lisensi Apache 2.0 di
+`libs/androidx-webkit-LICENSE.txt`).
+
+Tanda tangan memakai `debug.keystore` lokal di root proyek; bila belum ada,
+skrip membuatnya. Build berikutnya memakai keystore yang sama sehingga APK
+bisa mengupdate instalasi lama tanpa uninstall. **Jangan membagikan atau
+meng-commit keystore Anda** (sudah masuk `.gitignore`).
+
+### Tes logika
+
+```bash
+javac -d /tmp/mm-test src/id/multimuse/app/Logic.java test/LogicTest.java
+java -cp /tmp/mm-test LogicTest
+```
+
+171 tes logika murni: slot tanpa batas dan hanya dibuat setelah login
+terkonfirmasi, nama profil per slot, format waktu relatif, unduhan (nama
+berkas, sanitasi anti path-traversal, dedupe, mime), layar penuh/keyboard,
+Ruang Perintah (antrean, progres, ulangi-hanya-yang-gagal, parse `STATUS:`,
+template skill), dan geser urutan profil.
+
+## Struktur proyek
+
+```text
+AndroidManifest.xml          Manifest aplikasi
+build.sh                     Skrip build manual (unduh dependensi + verifikasi)
+src/id/multimuse/app/
+  MainActivity.java          UI utama: tab Akun/Perintah/Monitor/VPN/Atur
+  LoginActivity.java         Layar akun WebView, unduhan, layar penuh
+  Downloads.java             Mesin unduhan lokal (streaming, MediaStore)
+  DownloadFileProvider.java  Provider berkas unduhan (Android lama)
+  Logic.java                 Logika murni (diuji unit test)
+res/                         Ikon launcher
+libs/                        Lisensi AndroidX WebKit (jar diunduh saat build)
+test/LogicTest.java          Tes logika (JVM)
+CHANGELOG.md                 Riwayat versi
+LICENSE                      MIT
+```
+
+## Lisensi
+
+[MIT](LICENSE) © 2026 JaGir9. AndroidX WebKit dilisensikan terpisah di
+bawah Apache License 2.0.
