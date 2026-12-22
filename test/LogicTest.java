@@ -562,6 +562,98 @@ public class LogicTest {
         eq(Logic.MAX_BLOB_READ_BYTES, 1024L * 1024 * 1024,
                 "batas baca blob 1 GB");
 
+        // ---- v3.0: persentase pemakaian mingguan ----
+        // Format kartu + warna bar + urutan Monitor.
+        eq(Logic.formatUsagePercent(34), "34%", "kartu persen saja");
+        eq(Logic.formatUsagePercent(0), "0%", "kartu nol persen");
+        eq(Logic.formatUsagePercent(100), "100%", "kartu penuh");
+        eq(Logic.formatUsagePercent(-1), "\u2014%", "kartu belum ada data");
+        eq(Logic.sanitizeUsagePercent(-5), -1, "persen negatif = belum ada");
+        eq(Logic.sanitizeUsagePercent(140), 100, "persen dijepit 100");
+        eq(Logic.usageLevel(-1), 0, "level belum ada data");
+        eq(Logic.usageLevel(0), 1, "level rendah 0");
+        eq(Logic.usageLevel(59), 1, "level rendah 59");
+        eq(Logic.usageLevel(60), 2, "level menengah 60");
+        eq(Logic.usageLevel(84), 2, "level menengah 84");
+        eq(Logic.usageLevel(85), 3, "level tinggi 85");
+        eq(Logic.usageLevel(100), 3, "level tinggi 100");
+        eq(Logic.compareUsageForMonitor(10, 34) < 0, true,
+                "monitor terendah dulu");
+        eq(Logic.compareUsageForMonitor(34, 10) > 0, true,
+                "monitor tertinggi belakangan");
+        eq(Logic.compareUsageForMonitor(-1, 0) > 0, true,
+                "monitor belum ada data paling akhir");
+        eq(Logic.compareUsageForMonitor(0, -1) < 0, true,
+                "monitor ada data sebelum kosong");
+        eq(Logic.compareUsageForMonitor(-1, -1), 0, "monitor sama-sama kosong");
+        eq(Logic.usageSourceLabel("detected"), "terdeteksi", "sumber terdeteksi");
+        eq(Logic.usageSourceLabel("manual"), "manual", "sumber manual");
+        eq(Logic.usageSourceLabel(""), "", "sumber kosong");
+
+        // Isian manual panel detail.
+        eq(Logic.parseManualUsageInput("34"), 34, "manual angka");
+        eq(Logic.parseManualUsageInput("34%"), 34, "manual persen");
+        eq(Logic.parseManualUsageInput(" 34,5 "), 35, "manual desimal koma");
+        eq(Logic.parseManualUsageInput("0"), 0, "manual nol");
+        eq(Logic.parseManualUsageInput(""), -1, "manual kosong = hapus data");
+        eq(Logic.parseManualUsageInput("101"), -2, "manual di atas 100 ditolak");
+        eq(Logic.parseManualUsageInput("-3"), -2, "manual negatif ditolak");
+        eq(Logic.parseManualUsageInput("abc"), -2, "manual huruf ditolak");
+        eq(Logic.parseManualUsageInput(null), -2, "manual null ditolak");
+
+        // Parser usage: halaman Usage nyata (weekly + additional tokens).
+        eq(Logic.parseWeeklyUsagePercent(
+                "Settings General Usage Free plan Weekly limit 34% used "
+                        + "Resets Dec 22 Additional tokens 0% used "
+                        + "1B tokens left Never expires"),
+                34, "usage weekly menang atas additional tokens");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Usage Power Weekly limit resets on Dec 22 12% used "
+                        + "Additional tokens 55% used"),
+                12, "usage persen sesudah resets");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Weekly limit 100% used Resets tomorrow"),
+                100, "usage penuh");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Weekly limit 0% used Resets Dec 22"),
+                0, "usage nol");
+        eq(Logic.parseWeeklyUsagePercent(
+                "34% used Weekly limit Resets Dec 22"),
+                34, "usage persen sebelum label");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Pengaturan Penggunaan Batas mingguan 47% terpakai "
+                        + "Diatur ulang 22 Des Token tambahan 3% terpakai"),
+                47, "usage bahasa Indonesia");
+        eq(Logic.parseWeeklyUsagePercent(
+                "You've used 82% of your weekly limit. "
+                        + "It resets on Dec 22."),
+                82, "peringatan limit persen di depan");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Weekly limit reached. Your weekly limit resets Dec 22."),
+                100, "limit tercapai tanpa angka");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Weekly limit 34,5% used Resets Dec 22"),
+                35, "usage desimal dibulatkan");
+
+        // Jebakan: additional tokens saja / persen acak chat / tanpa konteks.
+        eq(Logic.parseWeeklyUsagePercent(
+                "Additional tokens 0% used 1B tokens left Never expires"),
+                -1, "additional tokens saja ditolak");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Weekly limit Resets Dec 22 Additional tokens 55% used"),
+                -1, "weekly tanpa angka, additional tidak diambil");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Diskon 50% hari ini, baterai 80%, progres unduhan 99%"),
+                -1, "persen acak chat ditolak");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Kemarin token mingguan saya naik 20% dari biasanya"),
+                -1, "ngobrol mingguan tanpa konteks usage ditolak");
+        eq(Logic.parseWeeklyUsagePercent(""), -1, "usage teks kosong");
+        eq(Logic.parseWeeklyUsagePercent(null), -1, "usage teks null");
+        eq(Logic.parseWeeklyUsagePercent(
+                "Weekly limit 140% used Resets Dec 22"),
+                -1, "usage di atas 100 ditolak");
+
         System.out.println("Tes logika: " + passed + " lulus, " + failed + " gagal");
         if (failed > 0) System.exit(1);
     }

@@ -24,8 +24,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION_CODE=11
-VERSION_NAME=2.9
+VERSION_CODE=12
+VERSION_NAME=3.0
 WEBKIT_VERSION=1.12.1
 WEBKIT_AAR_URL="https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/${WEBKIT_VERSION}/webkit-${WEBKIT_VERSION}.aar"
 WEBKIT_AAR_SHA256="18a0a51ad129e0c8563f031d46c8a7e61169f56ae84e562a0d75686941262111"

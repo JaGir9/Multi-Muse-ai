@@ -1207,4 +1207,243 @@ public final class Logic {
         }
         return name;
     }
+
+    // ---------- v3.0: persentase pemakaian mingguan per slot ----------
+    //
+    // Kartu akun hanya menampilkan persentase (mis. "34%") + bar tipis.
+    // Angkanya berasal dari dua sumber jujur saja:
+    //  1. terdeteksi: teks usage yang SEDANG TAMPIL di halaman yang
+    //     pengguna buka sendiri (Settings > General > Usage atau
+    //     peringatan limit), dibaca parser konservatif di bawah;
+    //  2. manual: pengguna mengedit sendiri di panel detail.
+    // Aplikasi TIDAK meminta data usage diam-diam ke server Muse,
+    // tidak memakai API/protokol privat, dan tidak membuka sesi akun
+    // di latar belakang. Nilai -1 = belum ada data (tampil "—%").
+
+    public static final int USAGE_UNKNOWN = -1;
+    public static final String USAGE_SOURCE_DETECTED = "detected";
+    public static final String USAGE_SOURCE_MANUAL = "manual";
+
+    /** Jepit persentase tersimpan: -1 (belum ada) atau 0..100. */
+    public static int sanitizeUsagePercent(int percent) {
+        if (percent < 0) return USAGE_UNKNOWN;
+        return Math.min(100, percent);
+    }
+
+    /** Label kartu: "34%" atau "—%" bila belum ada data. */
+    public static String formatUsagePercent(int percent) {
+        int p = sanitizeUsagePercent(percent);
+        return p == USAGE_UNKNOWN ? "\u2014%" : p + "%";
+    }
+
+    /**
+     * Tingkat warna bar: 0 belum ada data, 1 rendah (<60, hijau),
+     * 2 menengah (60..84, kuning), 3 tinggi (>=85, merah).
+     */
+    public static int usageLevel(int percent) {
+        int p = sanitizeUsagePercent(percent);
+        if (p == USAGE_UNKNOWN) return 0;
+        if (p < 60) return 1;
+        if (p < 85) return 2;
+        return 3;
+    }
+
+    /**
+     * Urutan Monitor: pemakaian terendah dulu, yang belum ada data
+     * paling akhir. Mengembalikan negatif bila a sebelum b.
+     */
+    public static int compareUsageForMonitor(int percentA, int percentB) {
+        int a = sanitizeUsagePercent(percentA);
+        int b = sanitizeUsagePercent(percentB);
+        if (a == USAGE_UNKNOWN && b == USAGE_UNKNOWN) return 0;
+        if (a == USAGE_UNKNOWN) return 1;
+        if (b == USAGE_UNKNOWN) return -1;
+        return Integer.compare(a, b);
+    }
+
+    /** Label sumber untuk panel detail/Monitor. */
+    public static String usageSourceLabel(String source) {
+        if (USAGE_SOURCE_DETECTED.equals(source)) return "terdeteksi";
+        if (USAGE_SOURCE_MANUAL.equals(source)) return "manual";
+        return "";
+    }
+
+    /**
+     * Parse isian manual pengguna: kosong = kosongkan data (-1),
+     * "34" / "34%" / "34,5" = 0..100 (dibulatkan), selain itu -2
+     * (tidak valid, jangan simpan).
+     */
+    public static int parseManualUsageInput(String raw) {
+        if (raw == null) return -2;
+        String s = raw.trim();
+        if (s.isEmpty()) return USAGE_UNKNOWN;
+        if (s.endsWith("%")) s = s.substring(0, s.length() - 1).trim();
+        if (s.isEmpty()) return -2;
+        try {
+            double v = Double.parseDouble(s.replace(',', '.'));
+            if (v < 0 || v > 100 || Double.isNaN(v)) return -2;
+            return (int) Math.round(v);
+        } catch (NumberFormatException e) {
+            return -2;
+        }
+    }
+
+    private static final String[] USAGE_KEYWORDS = {
+            "weekly limit", "batas mingguan",
+            "weekly usage", "penggunaan mingguan",
+            "jatah mingguan", "limit mingguan"
+    };
+
+    private static final java.util.regex.Pattern USAGE_PERCENT_USED =
+            java.util.regex.Pattern.compile(
+                    "(\\d{1,3}(?:[.,]\\d+)?)\\s*%\\s*"
+                            + "(used|terpakai|digunakan|of your|dari jatah|dari batas)");
+    private static final java.util.regex.Pattern USAGE_PERCENT_ANY =
+            java.util.regex.Pattern.compile("(\\d{1,3}(?:[.,]\\d+)?)\\s*%");
+
+    /**
+     * Baca persentase pemakaian jatah mingguan dari teks yang sedang
+     * tampil di halaman (potongan di sekitar kata kunci usage yang
+     * dikirim skrip pemindai, atau teks halaman apa adanya).
+     *
+     * Konservatif: hanya menerima persen yang jelas berkonteks
+     * weekly limit / batas mingguan DAN didukung penanda halaman
+     * usage (resets/reset, usage, settings, free plan, power,
+     * maximum) di dekatnya, atau pola "% used" yang sangat dekat
+     * dengan kata kuncinya. Persen "additional tokens" tidak pernah
+     * diambil: kandidat yang muncul setelah frasa itu (tanpa kata
+     * kunci mingguan lagi di antaranya) dilewati. Persen acak di isi
+     * chat (diskon, baterai, progres) tanpa konteks itu ditolak.
+     * Ragu = -1, jangan simpan.
+     */
+    public static int parseWeeklyUsagePercent(String visibleText) {
+        if (visibleText == null) return USAGE_UNKNOWN;
+        String text = visibleText.replaceAll("\\s+", " ").trim();
+        if (text.isEmpty() || text.length() > 20_000) return USAGE_UNKNOWN;
+        String lower = text.toLowerCase(java.util.Locale.ROOT);
+
+        int best = USAGE_UNKNOWN;
+        int bestDistance = Integer.MAX_VALUE;
+        for (String keyword : USAGE_KEYWORDS) {
+            int from = 0;
+            while (true) {
+                int idx = lower.indexOf(keyword, from);
+                if (idx < 0) break;
+                from = idx + keyword.length();
+                int segStart = Math.max(0, idx - 160);
+                int segEnd = Math.min(lower.length(), idx + 360);
+                String segment = lower.substring(segStart, segEnd);
+                int keywordAt = idx - segStart;
+                boolean hasUsageMarker = segment.contains("reset")
+                        || segment.contains("usage")
+                        || segment.contains("settings")
+                        || segment.contains("pengaturan")
+                        || segment.contains("free plan")
+                        || segment.contains("power")
+                        || segment.contains("maximum")
+                        || segment.contains("diatur ulang");
+                // Peringatan limit tercapai tanpa angka persen.
+                if (hasUsageMarker
+                        && (segment.contains("limit reached")
+                                || segment.contains("reached your weekly")
+                                || segment.contains("mencapai batas mingguan")
+                                || segment.contains("batas mingguan tercapai"))) {
+                    return 100;
+                }
+                int candidate = usageCandidateIn(segment, keywordAt,
+                        hasUsageMarker);
+                if (candidate != USAGE_UNKNOWN) {
+                    int distance = Math.abs(candidateDistance(segment,
+                            keywordAt));
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = candidate;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Jarak kandidat persen terpilih dari kata kunci (untuk memilih). */
+    private static int candidateDistance(String segment, int keywordAt) {
+        java.util.regex.Matcher m = USAGE_PERCENT_USED.matcher(segment);
+        int best = Integer.MAX_VALUE;
+        while (m.find()) {
+            if (isAdditionalTokensPercent(segment, m.start())) continue;
+            int d = m.start() - keywordAt;
+            if (Math.abs(d) < Math.abs(best)) best = d;
+        }
+        return best == Integer.MAX_VALUE ? 9999 : best;
+    }
+
+    /**
+     * Kandidat persen mingguan di satu segmen sekitar kata kunci,
+     * atau -1. Kandidat "% used/terpakai" dipilih yang terdekat kata
+     * kunci; persen polos hanya diterima bila ada penanda usage dan
+     * posisinya sesudah kata kunci dalam jarak wajar.
+     */
+    private static int usageCandidateIn(String segment, int keywordAt,
+                                        boolean hasUsageMarker) {
+        int best = USAGE_UNKNOWN;
+        int bestDistance = Integer.MAX_VALUE;
+        java.util.regex.Matcher used = USAGE_PERCENT_USED.matcher(segment);
+        while (used.find()) {
+            if (isAdditionalTokensPercent(segment, used.start())) continue;
+            int distance = used.start() - keywordAt;
+            // "% used" harus dekat kata kunci, atau segmennya memang
+            // halaman usage (ada penanda resets/settings/dll).
+            if (!hasUsageMarker && Math.abs(distance) > 60) continue;
+            if (distance < -160 || distance > 320) continue;
+            int value = usageValue(used.group(1));
+            if (value == USAGE_UNKNOWN) continue;
+            if (Math.abs(distance) < bestDistance) {
+                bestDistance = Math.abs(distance);
+                best = value;
+            }
+        }
+        if (best != USAGE_UNKNOWN) return best;
+        if (!hasUsageMarker) return USAGE_UNKNOWN;
+        java.util.regex.Matcher any = USAGE_PERCENT_ANY.matcher(segment);
+        while (any.find()) {
+            if (isAdditionalTokensPercent(segment, any.start())) continue;
+            int distance = any.start() - keywordAt;
+            if (distance < 0 || distance > 160) continue;
+            int value = usageValue(any.group(1));
+            if (value == USAGE_UNKNOWN) continue;
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = value;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Persen ini milik bar "additional tokens"? Ya bila frasa itu
+     * muncul sebelum persennya dan tidak ada kata kunci mingguan
+     * lagi di antara frasa itu dan persennya.
+     */
+    private static boolean isAdditionalTokensPercent(String segment,
+                                                     int percentAt) {
+        int addAt = segment.lastIndexOf("additional tokens", percentAt);
+        if (addAt < 0) addAt = segment.lastIndexOf("token tambahan", percentAt);
+        if (addAt < 0) return false;
+        String between = segment.substring(addAt, percentAt);
+        for (String keyword : USAGE_KEYWORDS) {
+            if (between.contains(keyword)) return false;
+        }
+        return true;
+    }
+
+    /** "34" / "34,5" -> 34/35; di luar 0..100 ditolak (-1). */
+    private static int usageValue(String number) {
+        try {
+            double v = Double.parseDouble(number.replace(',', '.'));
+            if (v < 0 || v > 100 || Double.isNaN(v)) return USAGE_UNKNOWN;
+            return (int) Math.round(v);
+        } catch (NumberFormatException e) {
+            return USAGE_UNKNOWN;
+        }
+    }
 }

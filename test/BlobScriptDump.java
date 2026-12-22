@@ -1,4 +1,5 @@
 import id.multimuse.app.BlobScripts;
+import id.multimuse.app.UsageScripts;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,6 +28,8 @@ public class BlobScriptDump {
                 BlobScripts.readScript("token-contoh-1234",
                         "blob:https://muse.ai/contoh-uuid"),
                 StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("usage.js"),
+                UsageScripts.scanScript(), StandardCharsets.UTF_8);
         System.out.println("Skrip ditulis ke " + dir);
     }
 }

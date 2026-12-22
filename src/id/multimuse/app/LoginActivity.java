@@ -82,6 +82,14 @@ import java.util.List;
  * frame utama (tertahan -> fetch -> XHR). JavaScript tidak dipakai untuk
  * membaca kredensial, token, cookie, atau isi chat/halaman.
  *
+ * Persentase usage v3.0: selagi layar akun ini terbuka di depan,
+ * aplikasi sesekali memindai teks yang SEDANG TAMPIL di frame utama
+ * muse.ai (potongan pendek di sekitar kata kunci weekly limit saja,
+ * lihat UsageScripts) dan parser konservatif Logic yang memutuskan
+ * angkanya. Tidak ada permintaan data usage ke server, tidak ada
+ * API/protokol privat, tidak ada sesi latar belakang. Hasilnya
+ * dikembalikan ke MainActivity untuk disimpan ke slot ini.
+ *
  * Mode "new": slot BELUM dibuat. Pengguna login dulu, lalu menekan
  * "Sudah login — simpan akun" dan mengisi nama/avatar/label; hasil itu
  * dikembalikan ke MainActivity yang baru membuat slotnya. Batal/back
@@ -111,6 +119,9 @@ public class LoginActivity extends Activity {
     public static final String RESULT_COLOR = "result_color";
     public static final String RESULT_LABEL = "result_label";
     public static final String RESULT_COMMAND_ACTION = "result_command_action";
+    // v3.0: persentase terdeteksi dari teks Usage yang tampil (-1 = tidak ada).
+    public static final String RESULT_USAGE_PERCENT = "result_usage_percent";
+    public static final String RESULT_USAGE_AT = "result_usage_at";
 
     private static final String MUSE_URL = "https://muse.ai";
     private static final int REQ_FILE_CHOOSER = 7001;
@@ -154,6 +165,18 @@ public class LoginActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private boolean finished;
     private boolean renderGone;
+    // v3.0: hasil deteksi persentase dari teks Usage yang tampil.
+    private int detectedUsagePercent = Logic.USAGE_UNKNOWN;
+    private long detectedUsageAt;
+    private boolean usageScanActive;
+    private final Runnable usageScanRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!usageScanActive || finished) return;
+            scanVisibleUsage();
+            uiHandler.postDelayed(this, 2500);
+        }
+    };
 
     // Unduhan lokal (v2.1) + hook blob (v2.9)
     private Downloads.Request pendingDownload;
@@ -270,6 +293,7 @@ public class LoginActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        stopUsageScan();
         flushCookies();
         if (webView != null) webView.onPause();
     }
@@ -278,10 +302,65 @@ public class LoginActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (webView != null) webView.onResume();
+        startUsageScan();
+    }
+
+    // ---------- deteksi persentase dari teks Usage yang tampil (v3.0) ----------
+
+    private void startUsageScan() {
+        if (usageScanActive) return;
+        usageScanActive = true;
+        uiHandler.postDelayed(usageScanRunnable, 1200);
+    }
+
+    private void stopUsageScan() {
+        usageScanActive = false;
+        uiHandler.removeCallbacks(usageScanRunnable);
+    }
+
+    /**
+     * Pindai teks yang sedang tampil di frame utama muse.ai.
+     * Skrip hanya mengembalikan potongan di sekitar kata kunci usage;
+     * parser konservatif yang memutuskan. Popup login tidak dipindai.
+     */
+    private void scanVisibleUsage() {
+        WebView view = webView;
+        if (view == null || popupWebView != null || renderGone) return;
+        String url = view.getUrl();
+        if (!Logic.isMuseOriginUrl(url)) return;
+        try {
+            view.evaluateJavascript(UsageScripts.scanScript(), value -> {
+                if (finished || value == null || "null".equals(value)) return;
+                String snippet;
+                try {
+                    Object parsed = new org.json.JSONTokener(value).nextValue();
+                    snippet = parsed instanceof String ? (String) parsed : "";
+                } catch (Exception e) {
+                    return;
+                }
+                int percent = Logic.parseWeeklyUsagePercent(snippet);
+                if (percent == Logic.USAGE_UNKNOWN) return;
+                boolean changed = percent != detectedUsagePercent;
+                detectedUsagePercent = percent;
+                detectedUsageAt = System.currentTimeMillis();
+                if (changed) {
+                    toast(accountName + ": " + percent + "%");
+                }
+            });
+        } catch (Exception ignored) {
+            // Halaman sedang berpindah; pemindaian berikutnya mencoba lagi.
+        }
+    }
+
+    /** Lampirkan hasil deteksi persentase ke intent hasil. */
+    private void putUsageResult(Intent data) {
+        data.putExtra(RESULT_USAGE_PERCENT, detectedUsagePercent);
+        data.putExtra(RESULT_USAGE_AT, detectedUsageAt);
     }
 
     @Override
     protected void onDestroy() {
+        stopUsageScan();
         if (activeBlobCapture != null && !activeBlobCapture.isDone()) {
             // Sumber blob: adalah halaman di layar ini; layar ditutup di
             // tengah pembacaan = tangkapan dibatalkan. Yang sudah tertangkap
@@ -718,6 +797,7 @@ public class LoginActivity extends Activity {
         data.putExtra(RESULT_PROFILE, profileName);
         data.putExtra(RESULT_LOGIN_CONFIRMED, "sent".equals(action));
         data.putExtra(RESULT_COMMAND_ACTION, action);
+        putUsageResult(data);
         setResult(RESULT_OK, data);
         finish();
     }
@@ -2224,6 +2304,7 @@ public class LoginActivity extends Activity {
         Intent data = new Intent();
         data.putExtra(RESULT_PROFILE, profileName);
         data.putExtra(RESULT_LOGIN_CONFIRMED, loginConfirmed);
+        putUsageResult(data);
         setResult(RESULT_OK, data);
         finish();
     }
@@ -2349,6 +2430,7 @@ public class LoginActivity extends Activity {
                             initialInput.getText().toString(), name));
                     data.putExtra(RESULT_COLOR, chosen[0]);
                     data.putExtra(RESULT_LABEL, labelInput.getText().toString().trim());
+                    putUsageResult(data);
                     setResult(RESULT_OK, data);
                     dialog.dismiss();
                     finish();

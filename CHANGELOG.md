@@ -2,6 +2,39 @@
 
 Semua perubahan penting Multi Muse dicatat di sini.
 
+## v3.0 — 2026-12-22
+
+- Kartu akun bersih hanya persentase: avatar + nama + persentase
+  pemakaian mingguan (mis. `34%`) dengan bar tipis berwarna (hijau
+  rendah, kuning menengah, merah mendekati penuh). Tulisan "Login"
+  dan "Aktif sekarang" dihapus dari kartu — semua akun memang sudah
+  login. Belum ada data tampil `—%` dengan bar kosong. Badge
+  DIPANTAU tetap untuk akun yang dipantau.
+- Persentase tersimpan per slot secara persisten: keluar aplikasi
+  (bukan logout) tetap ada, update menimpa terbawa, urutan drag
+  tidak menukar persen antar akun, hapus slot/reset data ikut
+  membersihkannya. Waktu terakhir diperbarui + sumbernya
+  (terdeteksi/manual) tampil di panel detail.
+- Deteksi semi-otomatis yang jujur: saat akun dibuka dan angka
+  usage sedang tampil di halaman yang pengguna buka sendiri
+  (Settings > General > Usage atau peringatan limit), aplikasi
+  membaca angka yang tampil itu (potongan teks di sekitar kata
+  kunci weekly limit saja, parser konservatif) dan menyimpannya ke
+  slot tersebut — tanpa ketik manual. Persen "additional tokens"
+  dan persen acak di isi chat tidak diambil. Aplikasi TIDAK
+  meminta data usage diam-diam ke server Muse, tidak memakai
+  API/protokol privat, dan tidak membuka sesi akun di latar
+  belakang; tanpa mampir ke halaman Usage, angka tidak terisi
+  sendiri.
+- Edit manual di panel detail (tombol Edit persen, 0–100,
+  kosongkan untuk kembali ke `—%`). Tab Monitor kini daftar
+  pemakaian per akun terurut dari terendah (`—%` di akhir) dengan
+  bar + persentase.
+- Header dirapikan: subtitle boleh dua baris dan chip VPN lebih
+  ramping, tidak lagi terpotong/menimpa di font besar.
+- Permission tidak bertambah, keystore debug sama, slot/sesi
+  terbawa; unduhan blob v2.9 dan Ruang Perintah tidak berubah.
+
 ## v2.9 — 2026-12-22
 
 - Perbaikan unduhan berkas dari halaman (blob, mis. Excel dari chat)

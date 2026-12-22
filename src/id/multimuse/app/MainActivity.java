@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
     private static final int REQ_COMMAND = 1003;
     private static final String KEY_COMMANDS = "commands_v1";
     private static final String MUSE_URL = "https://muse.ai";
-    private static final String VERSION = "2.9";
+    private static final String VERSION = "3.0";
     private static final String KEY_FULLSCREEN = "fullscreen_web";
 
     static final int[] AVATAR_COLORS = {
@@ -114,6 +114,12 @@ public class MainActivity extends Activity {
         long lastOpened;
         String label = ""; // opsional, mis. email — BUKAN password
         String note = "";
+        // v3.0: persentase pemakaian mingguan slot ini (-1 = belum ada
+        // data), waktu terakhir diperbarui, dan sumbernya
+        // ("detected" dari teks Usage yang tampil / "manual").
+        int usagePercent = Logic.USAGE_UNKNOWN;
+        long usageUpdatedAt;
+        String usageSource = "";
         String profile = ""; // nama profil WebView terisolasi milik slot ini
     }
 
@@ -270,6 +276,12 @@ public class MainActivity extends Activity {
                         ac.lastOpened = a.optLong("lastOpened", 0);
                         ac.label = a.optString("label", "");
                         ac.note = a.optString("note", "");
+                        // Data lama (v2.9 ke bawah) belum punya field ini:
+                        // optInt default -1 = kartu tampil —% (migrasi aman).
+                        ac.usagePercent = Logic.sanitizeUsagePercent(
+                                a.optInt("usagePercent", Logic.USAGE_UNKNOWN));
+                        ac.usageUpdatedAt = a.optLong("usageUpdatedAt", 0);
+                        ac.usageSource = a.optString("usageSource", "");
                         ac.profile = a.optString("profile", "");
                         if (!Logic.isOwnProfileName(ac.profile)) {
                             // Migrasi v1 -> v2: beri profil terisolasi sendiri.
@@ -439,6 +451,9 @@ public class MainActivity extends Activity {
                 j.put("lastOpened", a.lastOpened);
                 j.put("label", a.label);
                 j.put("note", a.note);
+                j.put("usagePercent", a.usagePercent);
+                j.put("usageUpdatedAt", a.usageUpdatedAt);
+                j.put("usageSource", a.usageSource);
                 j.put("profile", a.profile);
                 arr.put(j);
             }
@@ -660,6 +675,22 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * v3.0: simpan persentase yang terdeteksi dari teks Usage yang
+     * tampil saat akun ini dibuka (dikembalikan LoginActivity).
+     * Hanya angka 0..100 yang diterima; selain itu data lama utuh.
+     */
+    private void applyDetectedUsage(Intent data, Account a) {
+        if (data == null || a == null) return;
+        int percent = data.getIntExtra(
+                LoginActivity.RESULT_USAGE_PERCENT, Logic.USAGE_UNKNOWN);
+        if (percent < 0 || percent > 100) return;
+        a.usagePercent = percent;
+        a.usageUpdatedAt = data.getLongExtra(
+                LoginActivity.RESULT_USAGE_AT, System.currentTimeMillis());
+        a.usageSource = Logic.USAGE_SOURCE_DETECTED;
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -685,6 +716,7 @@ public class MainActivity extends Activity {
                 a.profile = profile;
                 a.markedLogin = true;
                 a.lastOpened = System.currentTimeMillis();
+                applyDetectedUsage(data, a);
                 accounts.add(a);
                 selectedId = a.id;
                 if (activeId == -1) activeId = a.id;
@@ -701,6 +733,7 @@ public class MainActivity extends Activity {
             Account a = find(pendingOpenAccountId);
             if (a != null && resultCode == RESULT_OK) {
                 a.lastOpened = System.currentTimeMillis();
+                applyDetectedUsage(data, a);
                 if (data != null && data.getBooleanExtra(
                         LoginActivity.RESULT_LOGIN_CONFIRMED, false)) {
                     a.markedLogin = true;
@@ -739,6 +772,7 @@ public class MainActivity extends Activity {
             }
             if (a != null && resultCode == RESULT_OK) {
                 a.lastOpened = System.currentTimeMillis();
+                applyDetectedUsage(data, a);
                 selectedId = a.id;
             }
             pendingCommandId = -1;
@@ -963,17 +997,19 @@ public class MainActivity extends Activity {
         appTitle.setEllipsize(TextUtils.TruncateAt.END);
         titles.addView(appTitle);
         if (!shortScreen) {
+            // v3.0: subtitle boleh dua baris agar tidak terpotong
+            // chip VPN di font besar (dulu "satu te...").
             TextView sub = text("Semua akun Muse Papa, satu tempat", 14, cMuted, false);
-            sub.setMaxLines(1);
+            sub.setMaxLines(2);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             titles.addView(sub);
         }
         header.addView(titles, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         boolean vpn = vpnActive();
-        vpnChip = text(vpn ? "VPN • Aktif" : "VPN • Tidak aktif", 14,
+        vpnChip = text(vpn ? "VPN • Aktif" : "VPN • Tidak aktif", 13,
                 dark ? 0xFF5EEAD4 : 0xFF0F766E, true);
-        vpnChip.setPadding(dp(14), dp(10), dp(14), dp(10));
+        vpnChip.setPadding(dp(12), dp(10), dp(12), dp(10));
         vpnChip.setMaxLines(1);
         vpnChip.setEllipsize(TextUtils.TruncateAt.END);
         vpnChip.setMinHeight(dp(48));
@@ -1137,7 +1173,7 @@ public class MainActivity extends Activity {
         sectionTitle.setEllipsize(TextUtils.TruncateAt.END);
         head.addView(sectionTitle,
                 lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView count = text(markedCount() + " login • tanpa batas",
+        TextView count = text(accounts.size() + " akun",
                 13, cAccent, false);
         count.setGravity(Gravity.END);
         LinearLayout.LayoutParams countP = lp(
@@ -1148,9 +1184,8 @@ public class MainActivity extends Activity {
         host.addView(head, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
-        TextView note = text("Ketuk lingkaran avatar untuk membuka akun; "
-                + "ketuk kartu untuk detail/edit; tekan-tahan-seret "
-                + "untuk urutan.",
+        TextView note = text("Ketuk avatar untuk membuka; ketuk kartu "
+                + "untuk detail; tahan-seret untuk urutan.",
                 13, cMuted, false);
         LinearLayout.LayoutParams np = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0);
@@ -1185,6 +1220,34 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Warna persentase/bar: hijau rendah, kuning menengah, merah tinggi. */
+    private int usageColor(int percent) {
+        switch (Logic.usageLevel(percent)) {
+            case 1: return dark ? 0xFF4ADE80 : 0xFF15803D;
+            case 2: return dark ? 0xFFFACC15 : 0xFFB45309;
+            case 3: return dark ? 0xFFF87171 : 0xFFB4232E;
+            default: return cMuted;
+        }
+    }
+
+    /** Bar tipis persentase; kosong bila belum ada data. */
+    private View usageBarView(int percent, int trackColor) {
+        LinearLayout track = hbox();
+        track.setBackground(rounded(trackColor, 3, 0, 0));
+        int value = Logic.sanitizeUsagePercent(percent);
+        if (value > 0) {
+            View fill = new View(this);
+            fill.setBackground(rounded(usageColor(value), 3, 0, 0));
+            track.addView(fill, lp(0, dp(6), value));
+            if (value < 100) {
+                track.addView(new View(this), lp(0, dp(6), 100 - value));
+            }
+        } else {
+            track.addView(new View(this), lp(0, dp(6), 1));
+        }
+        return track;
+    }
+
     private View accountCard(Account a) {
         boolean isActive = a.id == activeId;
         boolean isSelected = a.id == selectedId;
@@ -1194,10 +1257,14 @@ public class MainActivity extends Activity {
                 isSelected ? cAccent : cBorder, isSelected ? 2 : 1));
         card.setClickable(true);
         card.setFocusable(true);
-        card.setContentDescription(a.name + ", posisi " + positionOf(a)
-                + " dari " + accounts.size()
-                + (a.markedLogin ? ", bertanda login" : ", belum bertanda login")
-                + (isActive ? ", aktif sekarang, dipantau" : "")
+        // v3.0: kartu bersih — nama + persentase saja (semua akun
+        // memang sudah login; tulisan Login/Aktif sekarang dihapus).
+        card.setContentDescription(a.name + ", "
+                + (a.usagePercent == Logic.USAGE_UNKNOWN
+                        ? "persentase belum ada data"
+                        : a.usagePercent + " persen")
+                + ", posisi " + positionOf(a) + " dari " + accounts.size()
+                + (isActive ? ", dipantau" : "")
                 + ". Ketuk kartu untuk detail/edit; ketuk lingkaran avatar"
                 + " untuk langsung membuka akun ini"
                 + (accounts.size() > 1
@@ -1228,17 +1295,25 @@ public class MainActivity extends Activity {
         inner.addView(avatar);
         TextView name = text(a.name, 17, cText, true);
         name.setGravity(Gravity.CENTER);
-        name.setMaxLines(2);
+        name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams nameP = lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0);
         nameP.topMargin = dp(10);
         inner.addView(name, nameP);
-        String status = isActive ? "Aktif sekarang"
-                : a.markedLogin ? "Login" : "Belum login";
-        TextView st = text(status, 13, isActive ? cAccent : cMuted, isActive);
-        st.setGravity(Gravity.CENTER);
-        inner.addView(st);
+        TextView pct = text(Logic.formatUsagePercent(a.usagePercent), 15,
+                usageColor(a.usagePercent), true);
+        pct.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams pctP = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        pctP.topMargin = dp(2);
+        inner.addView(pct, pctP);
+        View bar = usageBarView(a.usagePercent,
+                dark ? 0xFF24345E : 0xFFD8E2EF);
+        LinearLayout.LayoutParams barP = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(6), 0);
+        barP.setMargins(dp(10), dp(6), dp(10), 0);
+        inner.addView(bar, barP);
         card.addView(inner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1482,6 +1557,22 @@ public class MainActivity extends Activity {
 
         addDetailRow(panel, "Status sesi",
                 a.markedLogin ? "Sudah login (konfirmasi Anda)" : "Belum login");
+        // v3.0: persentase mingguan + kapan/sumber terakhir diperbarui.
+        String usageValue = Logic.formatUsagePercent(a.usagePercent);
+        if (a.usagePercent != Logic.USAGE_UNKNOWN) {
+            String source = Logic.usageSourceLabel(a.usageSource);
+            usageValue += " • " + Logic.relativeTime(
+                    System.currentTimeMillis(), a.usageUpdatedAt)
+                    + (source.isEmpty() ? "" : " (" + source + ")");
+        } else {
+            usageValue += " • belum ada data";
+        }
+        addDetailRow(panel, "Pemakaian", usageValue);
+        View detailBar = usageBarView(a.usagePercent, 0xFFE5E7EB);
+        LinearLayout.LayoutParams detailBarP = lp(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(6), 0);
+        detailBarP.topMargin = dp(6);
+        panel.addView(detailBar, detailBarP);
         addDetailRow(panel, "Terakhir dibuka",
                 Logic.relativeTime(System.currentTimeMillis(), a.lastOpened));
         addDetailRow(panel, "VPN",
@@ -1567,6 +1658,14 @@ public class MainActivity extends Activity {
             p.topMargin = dp(10);
             panel.addView(editLabel, p);
         }
+
+        Button editUsage = actionButton("Edit persen", 0xFFE5E7EB, 0xFF111827,
+                "Edit persentase pemakaian " + a.name + " secara manual");
+        LinearLayout.LayoutParams usageP = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        usageP.topMargin = dp(10);
+        panel.addView(editUsage, usageP);
+        editUsage.setOnClickListener(v -> dialogUsage(a));
         return panel;
     }
 
@@ -1732,6 +1831,46 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Batal", null)
                 .show();
+    }
+
+    /** Edit manual persentase; kosong = kembali ke —% (belum ada data). */
+    private void dialogUsage(Account a) {
+        EditText input = dialogInput("Persen (0-100), kosongkan untuk —%",
+                a.usagePercent == Logic.USAGE_UNKNOWN
+                        ? "" : String.valueOf(a.usagePercent), 6);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        input.setContentDescription("Persentase pemakaian " + a.name);
+        TextView hint = text("Angka ini juga terisi sendiri bila Anda membuka "
+                + "akun ini lalu melihat Settings > General > Usage. "
+                + "Kosongkan untuk menghapus datanya.", 13, cMuted, false);
+        hint.setPadding(0, dp(12), 0, 0);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Persentase " + a.name)
+                .setView(dialogBox(input, hint))
+                .setPositiveButton("Simpan", null)
+                .setNegativeButton("Batal", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog
+                .getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    int parsed = Logic.parseManualUsageInput(
+                            input.getText().toString());
+                    if (parsed == -2) {
+                        input.setError("Isi angka 0 sampai 100, atau kosongkan");
+                        return;
+                    }
+                    a.usagePercent = parsed;
+                    a.usageUpdatedAt = System.currentTimeMillis();
+                    a.usageSource = parsed == Logic.USAGE_UNKNOWN
+                            ? "" : Logic.USAGE_SOURCE_MANUAL;
+                    save(); rebuild();
+                    dialog.dismiss();
+                    toast(parsed == Logic.USAGE_UNKNOWN
+                            ? "Persentase " + a.name + " dikosongkan."
+                            : a.name + ": " + parsed + "%.");
+                }));
+        dialog.show();
     }
 
     // ---------- tab Perintah (Ruang Perintah v2.3) ----------
@@ -2394,7 +2533,9 @@ public class MainActivity extends Activity {
         LinearLayout col = pageColumn();
         col.addView(text("Monitor", 24, cText, true));
         TextView note = text("Ringkasan data lokal di perangkat ini saja. "
-                + "Aplikasi tidak membaca sesi asli dari server Muse.", 14, cMuted, false);
+                + "Persentase terisi saat Anda membuka akun dan melihat "
+                + "halaman Usage, atau diedit manual di panel detail.",
+                14, cMuted, false);
         note.setPadding(0, dp(4), 0, dp(16));
         col.addView(note);
 
@@ -2430,10 +2571,19 @@ public class MainActivity extends Activity {
             col.addView(row);
         }
 
-        TextView head = text("Terakhir dibuka per akun", 19, cText, true);
+        TextView head = text("Pemakaian per akun", 19, cText, true);
         head.setPadding(0, dp(20), 0, dp(10));
         col.addView(head);
-        for (Account a : accounts) {
+        // v3.0: urut pemakaian terendah dulu; —% (belum ada data) akhir.
+        // Urutan grid tidak berubah — ini hanya tampilan Monitor.
+        List<Account> byUsage = new ArrayList<>(accounts);
+        byUsage.sort((x, y) -> {
+            int c = Logic.compareUsageForMonitor(
+                    x.usagePercent, y.usagePercent);
+            return c != 0 ? c : Integer.compare(
+                    accounts.indexOf(x), accounts.indexOf(y));
+        });
+        for (Account a : byUsage) {
             LinearLayout row = hbox();
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(16), dp(12), dp(16), dp(12));
@@ -2441,7 +2591,11 @@ public class MainActivity extends Activity {
             row.setBackground(rounded(cSurface, 18, cBorder, 1));
             row.setClickable(true);
             row.setFocusable(true);
-            row.setContentDescription(a.name + ", terakhir dibuka "
+            row.setContentDescription(a.name + ", "
+                    + (a.usagePercent == Logic.USAGE_UNKNOWN
+                            ? "persentase belum ada data"
+                            : a.usagePercent + " persen")
+                    + ", terakhir dibuka "
                     + Logic.relativeTime(System.currentTimeMillis(), a.lastOpened)
                     + ". Ketuk untuk membuka detail di tab Akun.");
             row.addView(avatarView(a, 44));
@@ -2455,11 +2609,17 @@ public class MainActivity extends Activity {
             monitorName.setEllipsize(TextUtils.TruncateAt.END);
             names.addView(monitorName);
             names.addView(text("Posisi " + positionOf(a) + " • "
-                    + (a.markedLogin ? "Sudah login (konfirmasi Anda)"
-                            : "Belum login"), 13, cMuted, false));
+                    + Logic.relativeTime(System.currentTimeMillis(), a.lastOpened),
+                    13, cMuted, false));
+            View monitorBar = usageBarView(a.usagePercent,
+                    dark ? 0xFF24345E : 0xFFD8E2EF);
+            LinearLayout.LayoutParams monitorBarP = lp(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(6), 0);
+            monitorBarP.topMargin = dp(6);
+            names.addView(monitorBar, monitorBarP);
             row.addView(names, namesP);
-            row.addView(text(Logic.relativeTime(System.currentTimeMillis(), a.lastOpened),
-                    14, cAccent, true));
+            row.addView(text(Logic.formatUsagePercent(a.usagePercent),
+                    16, usageColor(a.usagePercent), true));
             row.setOnClickListener(v -> {
                 selectedId = a.id;
                 currentTab = 0;
@@ -2680,7 +2840,8 @@ public class MainActivity extends Activity {
         TextView dataHead = text("Data", 18, cText, true);
         dataHead.setPadding(0, dp(22), 0, dp(8));
         col.addView(dataHead);
-        TextView dataNote = text("Data slot (nama, avatar, tanda login, catatan), "
+        TextView dataNote = text("Data slot (nama, avatar, tanda login, catatan, "
+                + "persentase pemakaian), "
                 + "Ruang Perintah (perintah, antrean, catatan laporan), dan "
                 + "sesi login tiap akun tersimpan lokal di perangkat ini saja, "
                 + "terpisah per slot. Aplikasi tidak menyimpan password/token dan "
@@ -2745,6 +2906,13 @@ public class MainActivity extends Activity {
                 + "dan berlaku di tab Akun, Monitor, dan pilihan akun perintah "
                 + "baru. Nama, sesi, dan status tiap akun tidak berubah; "
                 + "yang berubah hanya posisinya. Kartu Tambah selalu di akhir.\n\n"
+                + "Persentase:\n"
+                + "• Kartu akun hanya menampilkan persentase pemakaian "
+                + "mingguan + bar tipis. Angka terisi sendiri bila Anda "
+                + "membuka akun dan melihat Settings > General > Usage, "
+                + "atau diedit manual di panel detail. Aplikasi tidak "
+                + "meminta data usage ke server dan tidak membuka sesi "
+                + "akun di latar belakang.\n\n"
                 + "Ruang Perintah:\n"
                 + "• Tulis perintah sekali, kirim berurutan ke banyak akun "
                 + "(tempel + kirim oleh Anda), target bawaan chat baru.\n"

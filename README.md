@@ -10,14 +10,14 @@ dalam aplikasi ke situs resmi [muse.ai](https://muse.ai), setiap akun
 > membuka situs resmi muse.ai di dalam WebView dengan profil sesi terpisah
 > per akun.
 
-**Versi:** 2.9 (versionCode 11) · **Package:** `id.multimuse.app` ·
+**Versi:** 3.0 (versionCode 12) · **Package:** `id.multimuse.app` ·
 **Android:** 7.0+ (minSdk 24, targetSdk 35) · **Lisensi:** MIT
 
 ## Download APK
 
 APK siap install tersedia di halaman
 [**Releases**](https://github.com/JaGir9/Multi-Muse-ai/releases):
-unduh `Multi-Muse-v2.9.apk`, buka berkasnya, lalu install (izinkan
+unduh `Multi-Muse-v3.0.apk`, buka berkasnya, lalu install (izinkan
 "install aplikasi tidak dikenal" bila Android memintanya). Update versi
 berikutnya tinggal install APK rilis terbaru menimpa yang lama — slot dan
 sesi login tetap terbawa, tanpa uninstall.
@@ -41,9 +41,22 @@ manual (sideload), bukan rilis Play Store.
 - **Tanpa batas jumlah slot.** Batas praktisnya hanya ruang penyimpanan
   perangkat.
 - **Ketuk lingkaran avatar = langsung membuka akun.** Ketuk badan kartu
-  (nama/status) memilih akun dan menampilkan panel detail/edit (ganti
-  nama, hapus, avatar, label/catatan, jadikan aktif/dipantau, batalkan
-  tanda login) tanpa menggeser posisi halaman.
+  memilih akun dan menampilkan panel detail/edit (ganti nama, hapus,
+  avatar, label/catatan, edit persen, jadikan aktif/dipantau,
+  batalkan tanda login) tanpa menggeser posisi halaman.
+- **Kartu bersih hanya persentase.** Di bawah nama akun hanya tampil
+  persentase pemakaian mingguan (mis. `34%`) dengan bar tipis
+  berwarna (hijau rendah, kuning menengah, merah mendekati penuh);
+  belum ada data tampil `—%`. Angka tersimpan per slot dan tetap ada
+  setelah keluar aplikasi. Ia terisi sendiri bila Anda membuka akun
+  lalu melihat **Settings > General > Usage** (atau peringatan
+  limit): aplikasi membaca angka yang sedang tampil di halaman yang
+  Anda buka itu — potongan teks di sekitar kata kunci weekly limit
+  saja, dengan parser konservatif yang menolak persen "additional
+  tokens" dan persen acak di isi chat. Tanpa mampir ke halaman
+  Usage angka tidak terisi sendiri; aplikasi tidak meminta data
+  usage ke server dan tidak membuka sesi akun di latar belakang.
+  Edit manual tersedia di panel detail (tombol **Edit persen**).
 - **Geser urutan profil.** Tekan-tahan kartu lalu seret ke posisi lain —
   kartu lain bergeser memberi ruang secara live, halaman ikut ter-scroll
   di tepi, lepas untuk menaruh. Alternatif presisi: tombol **← Geser** /
@@ -85,7 +98,8 @@ manual (sideload), bukan rilis Play Store.
   tampil, dan window insets (status bar, navigation bar, cutout)
   dihormati di portrait maupun landscape.
 - **Tab Monitor** — ringkasan lokal (total slot, jumlah bertanda login,
-  akun aktif, terakhir dibuka per akun) dan daftar Unduhan.
+  akun aktif, aktivitas terakhir), daftar pemakaian per akun terurut
+  dari persentase terendah (`—%` di akhir), dan daftar Unduhan.
 - **Tab VPN** — mendeteksi apakah VPN perangkat sedang aktif dan membuka
   pengaturan VPN Android. Aplikasi **tidak menyediakan VPN** dan tidak
   mengubah IP.
@@ -98,9 +112,17 @@ manual (sideload), bukan rilis Play Store.
 
 - Aplikasi **tidak membaca, mengisi, atau menyimpan password atau token**.
   Anda mengetik kredensial sendiri hanya di halaman resmi muse.ai.
-- Semua data (daftar slot, label, riwayat Ruang Perintah, catatan unduhan)
-  tersimpan **lokal di perangkat**; sesi login disimpan WebView di profil
-  tiap slot. Tidak ada server, analitik, atau pelacakan dari aplikasi ini.
+- Semua data (daftar slot, label, persentase pemakaian, riwayat Ruang
+  Perintah, catatan unduhan) tersimpan **lokal di perangkat**; sesi
+  login disimpan WebView di profil tiap slot. Tidak ada server,
+  analitik, atau pelacakan dari aplikasi ini.
+- Pemindai persentase hanya berjalan selagi layar akun terbuka di
+  depan, hanya di frame utama muse.ai, dan hanya mengembalikan
+  potongan teks pendek di sekitar kata kunci "weekly limit" /
+  "batas mingguan" dari teks yang sedang tampil. Ia tidak meminta
+  data usage ke server Muse, tidak memakai API/protokol privat,
+  dan tidak membaca token, cookie, storage, atau isi percakapan di
+  luar potongan itu.
 - Cookie sesi hanya dipakai di memori sebagai header untuk unduhan HTTPS
   yang Anda minta sendiri dari host asal; tidak disimpan, tidak dicatat ke
   log, dan dibuang setelah unduhan selesai. Unduhan HTTP polos
@@ -160,24 +182,30 @@ meng-commit keystore Anda** (sudah masuk `.gitignore`).
 ```bash
 javac -d /tmp/mm-test src/id/multimuse/app/Logic.java \
     src/id/multimuse/app/BlobScripts.java \
+    src/id/multimuse/app/UsageScripts.java \
     test/LogicTest.java test/BlobScriptDump.java
 java -cp /tmp/mm-test LogicTest
 java -cp /tmp/mm-test BlobScriptDump /tmp/mm-js
 node --check /tmp/mm-js/hook.js
 node --check /tmp/mm-js/read.js
+node --check /tmp/mm-js/usage.js
 node test/blob-hook-node-test.js /tmp/mm-js
+node test/usage-scan-node-test.js /tmp/mm-js
 ```
 
-256 tes logika murni: slot tanpa batas dan hanya dibuat setelah login
+302 tes logika murni: slot tanpa batas dan hanya dibuat setelah login
 terkonfirmasi, nama profil per slot, format waktu relatif, unduhan (nama
 berkas, sanitasi anti path-traversal, dedupe, mime), layar penuh/keyboard,
 Ruang Perintah (antrean, progres, ulangi-hanya-yang-gagal, parse `STATUS:`,
 template skill), geser urutan profil, dan hook blob v2.9 (antrean blob
 tertahan + eviksi/TTL, pemilihan sumber baca, tahap/kode error, origin
-hook, nama asli dari klik). Ditambah 30 tes fungsional Node atas skrip
-hook persis yang disuntikkan (revoke sinkron situs, nama klik, eviksi,
-potongan 256 KB, stop, idempoten). Tes-tes ini tidak membuktikan unduhan
-blob di HP fisik; itu tetap perlu dites manual di perangkat.
+hook, nama asli dari klik), dan persentase v3.0 (parser usage
+konservatif termasuk jebakan additional tokens dan persen acak chat,
+isian manual, format kartu, warna bar, urutan Monitor). Ditambah 30
+tes fungsional Node atas skrip hook blob dan 9 tes pemindai usage
+persis yang disuntikkan. Tes-tes ini tidak membuktikan unduhan blob
+atau deteksi persentase di HP fisik; itu tetap perlu dites manual di
+perangkat.
 
 ## Struktur proyek
 
@@ -188,6 +216,7 @@ src/id/multimuse/app/
   MainActivity.java          UI utama: tab Akun/Perintah/Monitor/VPN/Atur
   LoginActivity.java         Layar akun WebView, unduhan, layar penuh
   BlobScripts.java           Skrip hook penahan blob + baca bertoken
+  UsageScripts.java          Skrip pemindai teks Usage yang tampil
   Downloads.java             Mesin unduhan lokal (streaming, MediaStore)
   DownloadFileProvider.java  Provider berkas unduhan (Android lama)
   Logic.java                 Logika murni (diuji unit test)
@@ -196,6 +225,7 @@ libs/                        Lisensi AndroidX WebKit (jar diunduh saat build)
 test/LogicTest.java          Tes logika (JVM)
 test/BlobScriptDump.java     Tulis skrip JS persis untuk diperiksa
 test/blob-hook-node-test.js  Tes fungsional hook di Node
+test/usage-scan-node-test.js Tes fungsional pemindai usage di Node
 CHANGELOG.md                 Riwayat versi
 LICENSE                      MIT
 ```
