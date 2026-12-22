@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
     private static final int REQ_COMMAND = 1003;
     private static final String KEY_COMMANDS = "commands_v1";
     private static final String MUSE_URL = "https://muse.ai";
-    private static final String VERSION = "2.7";
+    private static final String VERSION = "2.9";
     private static final String KEY_FULLSCREEN = "fullscreen_web";
 
     static final int[] AVATAR_COLORS = {

@@ -45,8 +45,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.Profile;
 import androidx.webkit.ProfileStore;
+import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -54,6 +56,9 @@ import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.List;
 
@@ -66,10 +71,16 @@ import java.util.List;
  * hanya di halaman resmi; aplikasi tidak membaca, mengisi, atau menyimpan
  * password/token. Satu-satunya pengecualian cookie: saat pengguna sendiri
  * mengunduh berkas (v2.1), cookie profil slot diteruskan hanya sebagai
- * header request unduhan itu, di memori saja (lihat Downloads). JavaScript
- * hanya disuntikkan untuk mengambil blob: yang pengguna klik tombol
- * download-nya, lewat bridge bertoken acak; tidak untuk membaca kredensial,
- * token, atau isi halaman.
+ * header request unduhan itu, di memori saja (lihat Downloads).
+ *
+ * Unduhan blob v2.9: hook document-start (hanya origin muse.ai dan
+ * subdomain-nya, termasuk subframe) menahan referensi Blob sebelum
+ * halaman sempat me-revoke-nya dan mencatat nama atribut download dari
+ * klik pengguna (lihat BlobScripts). Isi berkas hanya dibaca setelah
+ * pengguna mengklik unduh, atas permintaan aplikasi bertoken acak untuk
+ * URL blob persis yang diklik, dari frame asal klik bila diketahui atau
+ * frame utama (tertahan -> fetch -> XHR). JavaScript tidak dipakai untuk
+ * membaca kredensial, token, cookie, atau isi chat/halaman.
  *
  * Mode "new": slot BELUM dibuat. Pengguna login dulu, lalu menekan
  * "Sudah login — simpan akun" dan mengisi nama/avatar/label; hasil itu
@@ -144,13 +155,66 @@ public class LoginActivity extends Activity {
     private boolean finished;
     private boolean renderGone;
 
-    // Unduhan lokal (v2.1)
+    // Unduhan lokal (v2.1) + hook blob (v2.9)
     private Downloads.Request pendingDownload;
     private WeakReference<WebView> pendingDownloadSource;
-    private Downloads.BlobSink activeBlobSink;
-    private String activeBlobToken;
+    private Downloads.BlobCapture activeBlobCapture;
+    private BlobSession activeBlobSession;
+    private Downloads.BlobCapture pendingBlobCapture;
+    private String pendingBlobName;
     private volatile long lastBlobChunkAt;
     private boolean failDialogShowing;
+    private boolean documentStartSupported;
+    private boolean webMessageSupported;
+    /** Kanal pesan per frame muse.ai (frameId -> proxy balas). */
+    private final Map<String, FrameChannel> frameChannels =
+            new LinkedHashMap<>();
+    /** Pemberitahuan klik unduh blob terakhir dari hook. */
+    private final List<ClickNotice> clickNotices = new ArrayList<>();
+    /** Mengunci transisi sesi blob (bridge jalan di thread JavaBridge). */
+    private final Object blobLock = new Object();
+    private final android.os.Handler uiHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** Satu frame yang memasang hook dan bisa diminta membaca blob-nya. */
+    private static final class FrameChannel {
+        String frameId;
+        JavaScriptReplyProxy proxy;
+        String originHost = "";
+        boolean mainFrame;
+        WeakReference<WebView> webView;
+        long atMs;
+    }
+
+    /** Klik anchor blob yang dilihat hook (URL + nama download asli). */
+    private static final class ClickNotice {
+        String url;
+        String name = "";
+        String frameId;
+        WeakReference<WebView> webView;
+        long atMs;
+    }
+
+    /**
+     * Satu tangkapan blob berjalan: dua jalur baca yang mungkin (frame
+     * asal klik via kanal pesan, frame utama via bridge), meta pertama
+     * mengunci jalurnya, gagal hanya bila kedua jalur gagal.
+     */
+    private final class BlobSession {
+        Downloads.BlobCapture capture;
+        Downloads.Request request;
+        String token;
+        String url;
+        WeakReference<WebView> source;
+        String expectedFrameId;
+        int framePath = Logic.PATH_NOT_STARTED;
+        int mainPath = Logic.PATH_NOT_STARTED;
+        int lockedPath = Logic.SRC_NONE;
+        String frameError;
+        String mainError;
+        WeakReference<EditText> nameInput;
+        String initialDialogName = "";
+    }
 
     // ---------- lifecycle ----------
 
@@ -218,15 +282,18 @@ public class LoginActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (activeBlobSink != null && !activeBlobSink.isDone()) {
-            // Sumber blob: adalah halaman di layar ini; layar ditutup =
-            // blob tidak bisa lagi dibaca. Unduhan http/https biasa tetap
-            // berjalan di latar belakang (lihat Downloads).
-            activeBlobSink.fail("Unduhan dari halaman dibatalkan karena "
-                    + "layar akun ditutup sebelum selesai.");
+        if (activeBlobCapture != null && !activeBlobCapture.isDone()) {
+            // Sumber blob: adalah halaman di layar ini; layar ditutup di
+            // tengah pembacaan = tangkapan dibatalkan. Yang sudah tertangkap
+            // utuh dan sedang disimpan tetap diselesaikan (lihat Downloads).
+            activeBlobCapture.abortForPageClosed();
         }
-        activeBlobSink = null;
-        activeBlobToken = null;
+        activeBlobCapture = null;
+        activeBlobSession = null;
+        synchronized (blobLock) {
+            frameChannels.clear();
+            clickNotices.clear();
+        }
         destroyWebView(popupWebView);
         popupWebView = null;
         destroyWebView(webView);
@@ -918,10 +985,126 @@ public class LoginActivity extends Activity {
         w.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
                 onDownloadRequested(w, url, userAgent, contentDisposition,
                         mimeType, contentLength));
-        // Bridge khusus blob: hanya menerima potongan bertoken acak untuk
-        // unduhan yang baru saja pengguna konfirmasi (lihat BlobBridge).
-        w.addJavascriptInterface(new BlobBridge(), "MultiMuseDownload");
+        // Bridge khusus blob jalur frame utama: hanya menerima potongan
+        // bertoken acak untuk unduhan yang baru pengguna klik.
+        w.addJavascriptInterface(new BlobBridge(), BlobScripts.BRIDGE_OBJECT);
+        installBlobHook(w);
         return w;
+    }
+
+    /**
+     * Pasang hook penahan blob SEBELUM halaman membuat blob (v2.9):
+     * document-start script + kanal pesan per frame, keduanya hanya
+     * untuk origin muse.ai dan subdomain-nya (termasuk subframe di
+     * origin itu). Origin lain tidak dipasangi hook dan tidak bisa
+     * memakai kanal pesan. Bila fitur tidak didukung WebView perangkat,
+     * cadangan suntikan onPageStarted/onPageFinished di frame utama
+     * (lihat Client) dan jalur fetch/XHR lama tetap dipakai.
+     */
+    private void installBlobHook(WebView w) {
+        webMessageSupported = WebViewFeature.isFeatureSupported(
+                WebViewFeature.WEB_MESSAGE_LISTENER);
+        if (webMessageSupported) {
+            try {
+                WebViewCompat.addWebMessageListener(w,
+                        BlobScripts.MESSAGE_OBJECT,
+                        BlobScripts.allowedOrigins(),
+                        new BlobMessageListener());
+            } catch (Exception e) {
+                webMessageSupported = false;
+            }
+        }
+        documentStartSupported = WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT);
+        if (documentStartSupported) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(w,
+                        BlobScripts.hookScript(),
+                        BlobScripts.allowedOrigins());
+            } catch (Exception e) {
+                documentStartSupported = false;
+            }
+        }
+    }
+
+    /**
+     * Kanal pesan frame muse.ai -> aplikasi. Hanya menerima: siap,
+     * pemberitahuan klik unduh blob (URL + nama, tanpa isi), dan
+     * meta/potongan/selesai/gagal bertoken untuk unduhan yang aplikasi
+     * sendiri minta dari frame itu. Origin diperiksa ulang di sini
+     * walaupun daftar origin sudah membatasinya.
+     */
+    private class BlobMessageListener
+            implements WebViewCompat.WebMessageListener {
+        @Override
+        public void onPostMessage(WebView view, WebMessageCompat message,
+                                  Uri sourceOrigin, boolean isMainFrame,
+                                  JavaScriptReplyProxy replyProxy) {
+            try {
+                if (sourceOrigin == null
+                        || !"https".equals(sourceOrigin.getScheme())
+                        || !Logic.isMuseHost(sourceOrigin.getHost())) {
+                    return;
+                }
+                String data = message.getData();
+                if (data == null || data.length() > 600_000) return;
+                JSONObject o = new JSONObject(data);
+                String type = o.optString("type", "");
+                String frameId = o.optString("frame", "");
+                if (frameId.isEmpty() || frameId.length() > 64) return;
+                rememberFrameChannel(view, frameId, replyProxy,
+                        sourceOrigin.getHost(), isMainFrame);
+                if ("ready".equals(type)) {
+                    return;
+                }
+                if ("click".equals(type)) {
+                    onBlobClickNotice(view, frameId,
+                            o.optString("url", ""), o.optString("name", ""));
+                    return;
+                }
+                String token = o.optString("token", "");
+                if ("meta".equals(type)) {
+                    onBlobMeta(Logic.SRC_HELD_FRAME, frameId, token,
+                            o.optLong("size", -1), o.optString("mime", ""),
+                            o.optString("name", ""),
+                            o.optString("source", ""));
+                } else if ("chunk".equals(type)) {
+                    onBlobChunk(Logic.SRC_HELD_FRAME, frameId, token,
+                            o.optString("data", ""));
+                } else if ("complete".equals(type)) {
+                    onBlobComplete(Logic.SRC_HELD_FRAME, frameId, token);
+                } else if ("fail".equals(type)) {
+                    onBlobPathFail(Logic.SRC_HELD_FRAME, frameId, token,
+                            o.optString("code", ""));
+                }
+            } catch (Exception ignored) {
+                // Pesan rusak dari halaman diabaikan; unduhan yang sah
+                // tetap dijaga watchdog dan jalur cadangan.
+            }
+        }
+    }
+
+    private void rememberFrameChannel(WebView view, String frameId,
+                                      JavaScriptReplyProxy proxy,
+                                      String host, boolean isMainFrame) {
+        synchronized (blobLock) {
+            FrameChannel ch = frameChannels.get(frameId);
+            if (ch == null) {
+                ch = new FrameChannel();
+                ch.frameId = frameId;
+                frameChannels.put(frameId, ch);
+                while (frameChannels.size() > 32) {
+                    Iterator<String> it = frameChannels.keySet().iterator();
+                    it.next();
+                    it.remove();
+                }
+            }
+            ch.proxy = proxy;
+            ch.originHost = host == null ? "" : host;
+            ch.mainFrame = isMainFrame;
+            ch.webView = new WeakReference<>(view);
+            ch.atMs = System.currentTimeMillis();
+        }
     }
 
     private CookieManager cookieManager() {
@@ -996,6 +1179,11 @@ public class LoginActivity extends Activity {
             hideError();
             updateSubtitle(url);
             progress.setVisibility(View.VISIBLE);
+            // Cadangan bila document-start tidak didukung: pasang hook
+            // sedini mungkin di frame utama muse.ai (idempoten).
+            if (!documentStartSupported && Logic.isMuseOriginUrl(url)) {
+                view.evaluateJavascript(BlobScripts.hookScript(), null);
+            }
         }
 
         @Override
@@ -1003,6 +1191,12 @@ public class LoginActivity extends Activity {
             updateSubtitle(url);
             progress.setVisibility(View.INVISIBLE);
             flushCookies();
+            // Sabuk pengaman: pastikan hook terpasang di frame utama
+            // muse.ai sebelum pengguna mengklik unduh (idempoten, tidak
+            // membungkus ulang bila document-start sudah memasangnya).
+            if (Logic.isMuseOriginUrl(url)) {
+                view.evaluateJavascript(BlobScripts.hookScript(), null);
+            }
         }
 
         @Override
@@ -1160,12 +1354,36 @@ public class LoginActivity extends Activity {
         String fallback = "unduhan-muse-"
                 + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss",
                         java.util.Locale.US).format(new java.util.Date());
-        request.fileName = Logic.resolveDownloadFileName(
-                url, contentDisposition, request.mime, fallback);
-        dialogConfirmDownload(source, request);
+        // v2.9: nama asli dari atribut download klik anchor (dilihat
+        // hook) menang atas nama generik; sanitasi tetap berlaku.
+        ClickNotice notice = isBlob ? findClickNotice(source, url) : null;
+        request.fileName = isBlob
+                ? Logic.resolveBlobFileName(
+                        notice != null ? notice.name : "",
+                        contentDisposition, request.mime, fallback)
+                : Logic.resolveDownloadFileName(
+                        url, contentDisposition, request.mime, fallback);
+
+        Downloads.BlobCapture capture = null;
+        if (isBlob) {
+            // Baca blob SEGERA, sebelum dialog konfirmasi (v2.8), kini
+            // dari salinan yang ditahan hook sejak sebelum klik (v2.9)
+            // atau cadangan fetch/XHR. Tangkapan masuk cache privat;
+            // hanya disimpan ke Download/Multi Muse bila pengguna
+            // menekan Unduh, Batal membuang tangkapannya.
+            if (activeBlobCapture != null && !activeBlobCapture.isDone()) {
+                toast("Unduhan dari halaman sebelumnya masih berjalan. "
+                        + "Tunggu selesai dulu.");
+                return;
+            }
+            capture = startBlobCapture(source, request, notice);
+            if (capture == null) return;
+        }
+        dialogConfirmDownload(source, request, capture);
     }
 
-    private void dialogConfirmDownload(WebView source, Downloads.Request request) {
+    private void dialogConfirmDownload(WebView source, Downloads.Request request,
+                                       Downloads.BlobCapture capture) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), dp(4));
@@ -1182,22 +1400,7 @@ public class LoginActivity extends Activity {
         nameInput.setContentDescription("Nama berkas hasil unduhan, bisa diubah");
         box.addView(nameInput);
 
-        StringBuilder info = new StringBuilder();
-        info.append("Jenis: ").append(Logic.kindLabel(request.fileName, request.mime));
-        info.append("\nUkuran: ").append(request.contentLength > 0
-                ? Logic.formatSize(request.contentLength)
-                : "tidak diketahui");
-        info.append("\nTersimpan di: ").append(Downloads.FOLDER_LABEL)
-                .append(" (penyimpanan lokal HP ini)");
-        if (Logic.kindLabel(request.fileName, request.mime).equals("Gambar")
-                || Logic.kindLabel(request.fileName, request.mime).equals("Video")) {
-            info.append("\nGambar/video juga akan muncul di Galeri.");
-        }
-        if (request.isBlob) {
-            info.append("\n\nBerkas ini dibuat oleh halaman yang sedang Anda "
-                    + "buka. Tetap di layar ini sampai unduhan selesai.");
-        }
-        TextView infoText = text(info.toString(), 14, cText, false);
+        TextView infoText = text("", 14, cText, false);
         infoText.setPadding(0, dp(10), 0, 0);
         box.addView(infoText);
 
@@ -1221,10 +1424,12 @@ public class LoginActivity extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
-        new AlertDialog.Builder(this)
+        boolean[] decided = {false};
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Unduh berkas ini?")
                 .setView(scroll)
                 .setPositiveButton("Unduh", (d, w) -> {
+                    decided[0] = true;
                     String edited = Logic.sanitizeFileName(
                             nameInput.getText().toString());
                     if (edited.isEmpty()) edited = request.fileName;
@@ -1234,9 +1439,13 @@ public class LoginActivity extends Activity {
                         if (!ext.isEmpty()) edited = edited + "." + ext;
                     }
                     request.fileName = edited;
+                    if (capture != null) {
+                        ensurePermissionsThenConfirmBlob(capture, edited);
+                        return;
+                    }
                     // Cookie sesi slot: hanya untuk unduhan http/https yang
                     // pengguna minta ini, hanya di memori (lihat Downloads).
-                    if (!request.isBlob && !request.isData) {
+                    if (!request.isData) {
                         try {
                             request.cookie = cookieManager().getCookie(request.url);
                         } catch (Exception ignored) {
@@ -1247,16 +1456,97 @@ public class LoginActivity extends Activity {
                     ensurePermissionsThenStart(request, source);
                 })
                 .setNegativeButton("Batal", null)
-                .show();
+                .create();
+        dialog.setOnDismissListener(d -> {
+            // Batal/back/tutup dialog sebelum Unduh: buang tangkapan blob,
+            // tidak ada berkas yang masuk Download/Multi Muse.
+            if (!decided[0] && capture != null) {
+                capture.cancel();
+                clearBlobCapture(capture);
+            }
+        });
+        dialog.show();
+        if (capture != null) {
+            synchronized (blobLock) {
+                if (activeBlobSession != null
+                        && activeBlobSession.capture == capture) {
+                    activeBlobSession.nameInput =
+                            new WeakReference<>(nameInput);
+                    activeBlobSession.initialDialogName =
+                            nameInput.getText().toString();
+                }
+            }
+        }
+        updateDownloadDialogInfo(infoText, request, capture, dialog);
+    }
+
+    /** Info dialog + status tangkapan blob, diperbarui selagi dialog tampil. */
+    private void updateDownloadDialogInfo(TextView infoText,
+                                          Downloads.Request request,
+                                          Downloads.BlobCapture capture,
+                                          AlertDialog dialog) {
+        if (!dialog.isShowing()) return;
+        StringBuilder info = new StringBuilder();
+        info.append("Jenis: ").append(Logic.kindLabel(request.fileName, request.mime));
+        long size = capture != null && capture.total() > 0
+                ? capture.total() : request.contentLength;
+        info.append("\nUkuran: ").append(size > 0
+                ? Logic.formatSize(size) : "tidak diketahui");
+        info.append("\nTersimpan di: ").append(Downloads.FOLDER_LABEL)
+                .append(" (folder dibuat otomatis di penyimpanan lokal HP ini)");
+        if (Logic.kindLabel(request.fileName, request.mime).equals("Gambar")
+                || Logic.kindLabel(request.fileName, request.mime).equals("Video")) {
+            info.append("\nGambar/video juga akan muncul di Galeri.");
+        }
+        boolean failed = false;
+        if (capture != null && capture.source() != Logic.SRC_NONE) {
+            info.append("\nSumber: ")
+                    .append(Logic.blobSourceLabel(capture.source()));
+        }
+        if (capture != null) {
+            int state = capture.state();
+            if (state == Logic.BlobFlow.CAPTURING) {
+                info.append("\n\nMenyiapkan berkas dari halaman… ")
+                        .append(Logic.formatSize(capture.bytes()))
+                        .append(" terbaca. Anda bisa langsung menekan Unduh; "
+                                + "berkas disimpan begitu selesai dibaca.");
+            } else if (state == Logic.BlobFlow.CAPTURED) {
+                info.append("\n\nBerkas sudah siap (")
+                        .append(Logic.formatSize(capture.bytes()))
+                        .append("). Tekan Unduh untuk menyimpannya.");
+            } else if (state == Logic.BlobFlow.FAILED) {
+                failed = true;
+                info.append("\n\n⚠ ").append(capture.failure() != null
+                        ? capture.failure()
+                        : "Berkas dari halaman tidak dapat dibaca.");
+            }
+            if (state == Logic.BlobFlow.CAPTURING) {
+                String pending = pendingPathError(capture);
+                if (pending != null) {
+                    info.append("\nSatu cara baca gagal [kode: ")
+                            .append(pending)
+                            .append("], mencoba cara lain…");
+                }
+            }
+        }
+        infoText.setText(info.toString());
+        Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (positive != null) positive.setEnabled(!failed);
+        if (capture != null && !capture.isDone()
+                && capture.state() == Logic.BlobFlow.CAPTURING) {
+            infoText.postDelayed(() -> updateDownloadDialogInfo(
+                    infoText, request, capture, dialog), 400);
+        }
     }
 
     /**
      * Permission seminimal mungkin: Android 10+ tidak butuh permission
-     * storage (MediaStore). Android lama butuh WRITE_EXTERNAL_STORAGE saat
-     * unduhan pertama. Notifikasi progres (Android 13+) diminta sopan sekali;
-     * ditolak pun unduhan tetap jalan.
+     * storage (MediaStore membuat folder Download/Multi Muse otomatis).
+     * Android lama butuh WRITE_EXTERNAL_STORAGE saat unduhan pertama
+     * (folder dibuat dengan mkdirs). Notifikasi progres (Android 13+)
+     * diminta sopan sekali; ditolak pun unduhan tetap jalan.
      */
-    private void ensurePermissionsThenStart(Downloads.Request request, WebView source) {
+    private List<String> neededDownloadPermissions() {
         List<String> needed = new ArrayList<>();
         if (Build.VERSION.SDK_INT < 29
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -1270,6 +1560,11 @@ public class LoginActivity extends Activity {
                         .getBoolean("asked_notifications", false)) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
+        return needed;
+    }
+
+    private void ensurePermissionsThenStart(Downloads.Request request, WebView source) {
+        List<String> needed = neededDownloadPermissions();
         if (needed.isEmpty()) {
             startDownload(request, source);
             return;
@@ -1278,6 +1573,29 @@ public class LoginActivity extends Activity {
         pendingDownloadSource = new WeakReference<>(source);
         requestPermissions(needed.toArray(new String[0]),
                 REQ_DOWNLOAD_PERMISSIONS);
+    }
+
+    private void ensurePermissionsThenConfirmBlob(Downloads.BlobCapture capture,
+                                                  String finalName) {
+        List<String> needed = neededDownloadPermissions();
+        if (needed.isEmpty()) {
+            confirmBlob(capture, finalName);
+            return;
+        }
+        // Tangkapan sudah aman di cache; jeda izin tidak membunuh blob lagi.
+        pendingBlobCapture = capture;
+        pendingBlobName = finalName;
+        requestPermissions(needed.toArray(new String[0]),
+                REQ_DOWNLOAD_PERMISSIONS);
+    }
+
+    private void confirmBlob(Downloads.BlobCapture capture, String finalName) {
+        if (!capture.confirm(finalName, downloadCallback(capture))) {
+            toast(capture.failure() != null ? capture.failure()
+                    : "Berkas dari halaman tidak dapat dibaca. Ketuk tombol "
+                            + "unduh berkas itu lagi di halaman.");
+            clearBlobCapture(capture);
+        }
     }
 
     @Override
@@ -1290,49 +1608,72 @@ public class LoginActivity extends Activity {
         Downloads.Request request = pendingDownload;
         WebView source = pendingDownloadSource != null
                 ? pendingDownloadSource.get() : null;
+        Downloads.BlobCapture capture = pendingBlobCapture;
+        String blobName = pendingBlobName;
         pendingDownload = null;
         pendingDownloadSource = null;
-        if (request == null) return;
+        pendingBlobCapture = null;
+        pendingBlobName = null;
         if (Build.VERSION.SDK_INT < 29
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                         != PackageManager.PERMISSION_GRANTED) {
-            request.cookie = null;
+            if (request != null) request.cookie = null;
+            if (capture != null) {
+                capture.cancel();
+                clearBlobCapture(capture);
+            }
             toast("Unduhan dibatalkan: izin penyimpanan diperlukan di Android "
                     + "versi ini untuk menyimpan ke " + Downloads.FOLDER_LABEL + ".");
             return;
         }
         // Izin notifikasi ditolak tidak menghalangi unduhan.
-        startDownload(request, source);
+        if (capture != null) {
+            confirmBlob(capture, blobName);
+        } else if (request != null) {
+            startDownload(request, source);
+        }
     }
 
-    private Downloads.Callback downloadCallback() {
+    private Downloads.Callback downloadCallback(Downloads.BlobCapture capture) {
         return new Downloads.Callback() {
             @Override
             public void onDone(Downloads.Record record) {
+                if (capture != null) clearBlobCapture(capture);
                 // Toast + notifikasi "Buka file" sudah ditangani Downloads.
             }
 
             @Override
             public void onFail(Downloads.Request request, String message) {
+                if (capture != null) clearBlobCapture(capture);
                 if (isFinishing() || isDestroyed() || failDialogShowing) {
                     request.cookie = null;
                     return;
                 }
                 failDialogShowing = true;
-                new AlertDialog.Builder(LoginActivity.this)
+                AlertDialog.Builder builder = new AlertDialog.Builder(LoginActivity.this)
                         .setTitle("Unduhan gagal")
-                        .setMessage(message)
-                        .setPositiveButton("Coba lagi", (d, w) -> {
-                            failDialogShowing = false;
-                            WebView source = popupWebView != null
-                                    ? popupWebView : webView;
-                            ensurePermissionsThenStart(request, source);
-                        })
-                        .setNegativeButton("Tutup", (d, w) -> {
-                            failDialogShowing = false;
-                            request.cookie = null;
-                        })
-                        .setOnCancelListener(d -> {
+                        .setMessage(message);
+                if (request.isBlob) {
+                    // Blob lama sudah tidak ada; tombol "Coba lagi" yang
+                    // mengulang fetch yang sama tidak akan pernah berhasil.
+                    // Jalan yang benar: ketuk unduh lagi di halaman.
+                    builder.setPositiveButton("Tutup", (d, w) -> {
+                        failDialogShowing = false;
+                        request.cookie = null;
+                    });
+                } else {
+                    builder.setPositiveButton("Coba lagi", (d, w) -> {
+                                failDialogShowing = false;
+                                WebView source = popupWebView != null
+                                        ? popupWebView : webView;
+                                ensurePermissionsThenStart(request, source);
+                            })
+                            .setNegativeButton("Tutup", (d, w) -> {
+                                failDialogShowing = false;
+                                request.cookie = null;
+                            });
+                }
+                builder.setOnCancelListener(d -> {
                             failDialogShowing = false;
                             request.cookie = null;
                         })
@@ -1342,128 +1683,520 @@ public class LoginActivity extends Activity {
     }
 
     private void startDownload(Downloads.Request request, WebView source) {
-        if (!request.isBlob) {
-            Downloads.start(this, request, downloadCallback());
-            return;
-        }
-        // blob: hanya bisa dibaca dari halaman yang membuatnya. Skrip kecil
-        // di bawah hanya mengambil blob yang baru pengguna klik, per potongan,
-        // dan mengirimnya ke bridge bertoken acak. Ia tidak membaca
-        // kredensial/token/isi halaman lain.
-        if (source == null) {
-            request.cookie = null;
-            toast("Halaman asal unduhan sudah tertutup, blob tidak dapat dibaca. "
-                    + "Buka lagi berkasnya lalu unduh ulang.");
-            return;
-        }
-        if (activeBlobSink != null && !activeBlobSink.isDone()) {
-            toast("Unduhan dari halaman sebelumnya masih berjalan. "
-                    + "Tunggu selesai dulu.");
-            return;
-        }
-        Downloads.BlobSink sink = new Downloads.BlobSink(
-                this, request, downloadCallback());
-        try {
-            sink.begin();
-        } catch (Exception e) {
-            toast("Tidak dapat menyiapkan berkas tujuan di "
-                    + Downloads.FOLDER_LABEL + ".");
-            return;
-        }
-        activeBlobSink = sink;
-        activeBlobToken = UUID.randomUUID().toString();
-        lastBlobChunkAt = System.currentTimeMillis();
-        String script = "(async function(){"
-                + "var token=" + JSONObject.quote(activeBlobToken) + ";"
-                + "var url=" + JSONObject.quote(request.url) + ";"
-                + "try{"
-                + "var r=await fetch(url);"
-                + "var b=await r.blob();"
-                + "if(b.size>" + Downloads.maxBlobBytes() + "){"
-                + "MultiMuseDownload.fail(token,'Berkas terlalu besar untuk "
-                + "diunduh lewat halaman (batas 1 GB).');return;}"
-                + "var CH=262144;"
-                + "for(var o=0;o<b.size;o+=CH){"
-                + "var buf=await b.slice(o,o+CH).arrayBuffer();"
-                + "var bytes=new Uint8Array(buf);var bin='';"
-                + "for(var i=0;i<bytes.length;i+=32768){"
-                + "bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+32768));}"
-                + "if(!MultiMuseDownload.chunk(token,btoa(bin)))return;"
-                + "}"
-                + "MultiMuseDownload.complete(token);"
-                + "}catch(e){"
-                + "MultiMuseDownload.fail(token,'Berkas dari halaman (blob) "
-                + "tidak dapat dibaca. Mungkin halamannya sudah berubah; "
-                + "buka lagi berkasnya lalu unduh ulang.');"
-                + "}})();";
-        source.evaluateJavascript(script, null);
-        // Jaga-jaga bila halaman berhenti mengirim potongan (mis. berpindah
-        // halaman): gagal jujur setelah 2 menit tanpa potongan baru.
-        String token = activeBlobToken;
-        android.os.Handler handler =
-                new android.os.Handler(android.os.Looper.getMainLooper());
-        Runnable watchdog = new Runnable() {
-            @Override
-            public void run() {
-                if (!token.equals(activeBlobToken)
-                        || activeBlobSink == null || activeBlobSink.isDone()) {
-                    return;
+        // Hanya http/https dan data:; blob: lewat startBlobCapture.
+        Downloads.start(this, request, downloadCallback(null));
+    }
+
+    // ---------- tangkapan blob v2.9: hook tertahan + cadangan ----------
+
+    /** Pemberitahuan klik hook yang cocok dengan unduhan yang baru berbunyi. */
+    private ClickNotice findClickNotice(WebView source, String url) {
+        synchronized (blobLock) {
+            long now = System.currentTimeMillis();
+            ClickNotice best = null;
+            Iterator<ClickNotice> it = clickNotices.iterator();
+            while (it.hasNext()) {
+                ClickNotice n = it.next();
+                if (now - n.atMs > Logic.CLICK_NOTICE_WINDOW_MS + 30_000) {
+                    it.remove();
+                    continue;
                 }
-                if (System.currentTimeMillis() - lastBlobChunkAt > 120_000) {
-                    activeBlobSink.fail("Unduhan dari halaman berhenti "
-                            + "merespons. Buka lagi berkasnya lalu unduh ulang.");
-                    activeBlobSink = null;
-                    activeBlobToken = null;
-                    return;
+                WebView owner = n.webView != null ? n.webView.get() : null;
+                if (owner != null && source != null && owner != source) {
+                    continue;
                 }
-                handler.postDelayed(this, 30_000);
+                if (Logic.clickNoticeMatches(n.url, n.atMs, url, now)) {
+                    best = n; // yang paling baru menang
+                }
             }
-        };
-        handler.postDelayed(watchdog, 30_000);
+            return best;
+        }
     }
 
     /**
-     * Jembatan blob: -> aplikasi. Halaman mana pun bisa MELIHAT objek ini,
-     * tetapi hanya potongan dengan token acak unduhan aktif yang diterima,
-     * dan token itu hanya diketahui skrip yang kita suntikkan setelah
-     * pengguna mengonfirmasi unduhan blob tersebut.
+     * Hook melihat klik anchor blob: simpan frame asal + nama download
+     * asli. Bila tangkapan untuk URL itu sudah berjalan dari frame utama
+     * dan belum terkunci, mulai juga jalur frame asal (meta pertama yang
+     * mengunci). Isi berkas tidak dibaca hanya karena klik ini —
+     * pembacaan dimulai aplikasi setelah DownloadListener berbunyi.
+     */
+    private void onBlobClickNotice(WebView view, String frameId,
+                                   String url, String name) {
+        if (url == null || !url.startsWith("blob:") || url.length() > 2048) {
+            return;
+        }
+        ClickNotice notice = new ClickNotice();
+        notice.url = url;
+        notice.name = name == null ? ""
+                : name.substring(0, Math.min(name.length(), 300));
+        notice.frameId = frameId;
+        notice.webView = new WeakReference<>(view);
+        notice.atMs = System.currentTimeMillis();
+        BlobSession session;
+        synchronized (blobLock) {
+            clickNotices.add(notice);
+            while (clickNotices.size() > 20) clickNotices.remove(0);
+            session = activeBlobSession;
+        }
+        if (session == null || !url.equals(session.url)) return;
+        if (session.capture.state() != Logic.BlobFlow.CAPTURING) return;
+        updateNameFromPage(session, notice.name);
+        synchronized (blobLock) {
+            if (session.lockedPath != Logic.SRC_NONE
+                    || session.framePath != Logic.PATH_NOT_STARTED) {
+                return;
+            }
+        }
+        startFrameRead(session, notice);
+    }
+
+    /**
+     * Mulai membaca blob yang baru pengguna klik, SEGERA, ke cache
+     * privat. Urutan sumber v2.9: (1) salinan tertahan hook di frame
+     * asal klik bila hook memberi tahu frame-nya, (2) salinan tertahan
+     * hook di frame utama, (3) fetch(blobUrl), (4) XHR. Jalur yang
+     * gagal memulai jalur cadangan; meta pertama mengunci jalur agar
+     * potongan tidak tercampur. Token acak per unduhan; hanya blob
+     * persis yang pengguna klik yang diminta.
+     */
+    private Downloads.BlobCapture startBlobCapture(WebView source,
+                                                   Downloads.Request request,
+                                                   ClickNotice notice) {
+        if (source == null) {
+            toast("Halaman asal unduhan sudah tertutup, berkas tidak dapat "
+                    + "dibaca. Buka lagi berkasnya lalu ketuk unduh lagi.");
+            return null;
+        }
+        Downloads.BlobCapture capture = new Downloads.BlobCapture(this, request);
+        try {
+            capture.begin();
+        } catch (Exception e) {
+            toast(e.getMessage() != null ? e.getMessage()
+                    : Logic.formatBlobError(Logic.ERR_CACHE, null));
+            return null;
+        }
+        BlobSession session = new BlobSession();
+        session.capture = capture;
+        session.request = request;
+        session.token = UUID.randomUUID().toString();
+        session.url = request.url;
+        session.source = new WeakReference<>(source);
+        synchronized (blobLock) {
+            activeBlobSession = session;
+            activeBlobCapture = capture;
+        }
+        lastBlobChunkAt = System.currentTimeMillis();
+
+        boolean hasFrame;
+        synchronized (blobLock) {
+            hasFrame = notice != null
+                    && frameChannels.containsKey(notice.frameId);
+        }
+        if (Logic.firstBlobPath(hasFrame) == Logic.SRC_HELD_FRAME) {
+            startFrameRead(session, notice);
+            // Bila frame asal tidak kunjung menjawab (proxy basi dsb.),
+            // jalur frame utama dimulai menyusul; meta pertama mengunci.
+            uiHandler.postDelayed(() -> {
+                synchronized (blobLock) {
+                    if (activeBlobSession != session
+                            || session.lockedPath != Logic.SRC_NONE
+                            || session.mainPath != Logic.PATH_NOT_STARTED
+                            || capture.state() != Logic.BlobFlow.CAPTURING) {
+                        return;
+                    }
+                }
+                startMainRead(session);
+            }, 3_000);
+        } else {
+            startMainRead(session);
+        }
+
+        // Watchdog: halaman berhenti mengirim = gagal jujur bertahap+kode
+        // setelah 2 menit tanpa meta/potongan baru.
+        uiHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (blobLock) {
+                    if (activeBlobSession != session
+                            || capture.state() != Logic.BlobFlow.CAPTURING) {
+                        return;
+                    }
+                }
+                if (System.currentTimeMillis() - lastBlobChunkAt > 120_000) {
+                    capture.captureFailed(Logic.formatBlobError(
+                            Logic.ERR_WATCHDOG, null));
+                    sendStopToFrame(session);
+                    return;
+                }
+                uiHandler.postDelayed(this, 30_000);
+            }
+        }, 30_000);
+        return capture;
+    }
+
+    /** Minta frame asal klik membaca salinan tertahannya (bertoken). */
+    private void startFrameRead(BlobSession session, ClickNotice notice) {
+        FrameChannel channel;
+        synchronized (blobLock) {
+            if (session.framePath != Logic.PATH_NOT_STARTED) return;
+            session.expectedFrameId = notice.frameId;
+            channel = frameChannels.get(notice.frameId);
+            if (channel == null || channel.proxy == null) {
+                session.framePath = Logic.PATH_FAILED;
+                session.frameError = Logic.ERR_NO_HELD_BLOB;
+            } else {
+                session.framePath = Logic.PATH_RUNNING;
+            }
+        }
+        if (channel == null || channel.proxy == null) {
+            maybeStartFallback(session, Logic.SRC_HELD_FRAME);
+            return;
+        }
+        JavaScriptReplyProxy proxy = channel.proxy;
+        uiHandler.post(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("type", "read");
+                req.put("token", session.token);
+                req.put("url", session.url);
+                proxy.postMessage(req.toString());
+            } catch (Exception e) {
+                onBlobPathFail(Logic.SRC_HELD_FRAME, notice.frameId,
+                        session.token, Logic.ERR_NO_HELD_BLOB);
+            }
+        });
+    }
+
+    /** Baca dari frame utama: tertahan hook -> fetch -> XHR (di skrip). */
+    private void startMainRead(BlobSession session) {
+        WebView source;
+        synchronized (blobLock) {
+            if (session.mainPath != Logic.PATH_NOT_STARTED) return;
+            session.mainPath = Logic.PATH_RUNNING;
+            source = session.source != null ? session.source.get() : null;
+        }
+        if (source == null) {
+            onBlobPathFail(Logic.SRC_HELD_MAIN, null, session.token,
+                    Logic.ERR_PAGE_CLOSED);
+            return;
+        }
+        String script = BlobScripts.readScript(session.token, session.url);
+        uiHandler.post(() -> {
+            try {
+                source.evaluateJavascript(script, null);
+            } catch (Exception e) {
+                onBlobPathFail(Logic.SRC_HELD_MAIN, null, session.token,
+                        Logic.ERR_BLOB_GONE);
+            }
+        });
+    }
+
+    /** Setelah satu jalur gagal: mulai cadangan / beri tenggang / menyerah. */
+    private void maybeStartFallback(BlobSession session, int failedPath) {
+        boolean startMain = false;
+        boolean graceForClick = false;
+        boolean failNow = false;
+        synchronized (blobLock) {
+            if (session.lockedPath != Logic.SRC_NONE) return;
+            if (session.capture.state() != Logic.BlobFlow.CAPTURING) return;
+            if (Logic.shouldFailCapture(session.framePath, session.mainPath)) {
+                failNow = true;
+            } else if (failedPath == Logic.SRC_HELD_FRAME
+                    && Logic.shouldStartFallback(session.framePath,
+                            session.mainPath)) {
+                startMain = true;
+            } else if (failedPath == Logic.SRC_HELD_MAIN
+                    && session.framePath == Logic.PATH_NOT_STARTED) {
+                // Pemberitahuan klik hook mungkin masih dalam perjalanan;
+                // beri tenggang singkat sebelum menyerah. Tanpa kanal
+                // pesan, pemberitahuan tidak akan pernah datang.
+                if (webMessageSupported) graceForClick = true;
+                else {
+                    session.framePath = Logic.PATH_FAILED;
+                    session.frameError = Logic.ERR_NO_HELD_BLOB;
+                    failNow = true;
+                }
+            }
+        }
+        if (startMain) {
+            startMainRead(session);
+        } else if (graceForClick) {
+            uiHandler.postDelayed(() -> {
+                synchronized (blobLock) {
+                    if (activeBlobSession != session
+                            || session.lockedPath != Logic.SRC_NONE
+                            || session.framePath != Logic.PATH_NOT_STARTED
+                            || session.capture.state()
+                                    != Logic.BlobFlow.CAPTURING) {
+                        return;
+                    }
+                    session.framePath = Logic.PATH_FAILED;
+                    session.frameError = Logic.ERR_NO_HELD_BLOB;
+                }
+                failSession(session);
+            }, 1_500);
+        } else if (failNow) {
+            failSession(session);
+        }
+    }
+
+    /** Kedua jalur gagal: gagal akhir bertahap + kedua kode (diagnostik). */
+    private void failSession(BlobSession session) {
+        String primary;
+        String secondary;
+        synchronized (blobLock) {
+            primary = session.mainError != null
+                    ? session.mainError : session.frameError;
+            secondary = session.mainError != null
+                    ? session.frameError : null;
+        }
+        session.capture.captureFailed(
+                Logic.formatBlobError(primary, secondary));
+        sendStopToFrame(session);
+    }
+
+    private void sendStopToFrame(BlobSession session) {
+        FrameChannel channel;
+        synchronized (blobLock) {
+            channel = session.expectedFrameId == null ? null
+                    : frameChannels.get(session.expectedFrameId);
+        }
+        if (channel == null || channel.proxy == null) return;
+        JavaScriptReplyProxy proxy = channel.proxy;
+        uiHandler.post(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("type", "stop");
+                req.put("token", session.token);
+                proxy.postMessage(req.toString());
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    /** Kode jalur yang sudah gagal selagi jalur lain masih mencoba. */
+    private String pendingPathError(Downloads.BlobCapture capture) {
+        synchronized (blobLock) {
+            BlobSession session = activeBlobSession;
+            if (session == null || session.capture != capture) return null;
+            if (session.lockedPath != Logic.SRC_NONE) return null;
+            if (session.framePath == Logic.PATH_FAILED) {
+                return session.frameError;
+            }
+            if (session.mainPath == Logic.PATH_FAILED) {
+                return session.mainError;
+            }
+            return null;
+        }
+    }
+
+    /** Nama asli dari halaman masuk dialog bila pengguna belum mengubahnya. */
+    private void updateNameFromPage(BlobSession session, String pageName) {
+        if (pageName == null || pageName.trim().isEmpty()) return;
+        String resolved = Logic.resolveBlobFileName(pageName, null,
+                session.request.mime, session.request.fileName);
+        if (resolved.isEmpty() || resolved.equals(session.request.fileName)) {
+            return;
+        }
+        uiHandler.post(() -> {
+            synchronized (blobLock) {
+                if (activeBlobSession != session) return;
+                if (session.capture.state() == Logic.BlobFlow.SAVING
+                        || session.capture.isDone()) {
+                    return;
+                }
+                EditText input = session.nameInput != null
+                        ? session.nameInput.get() : null;
+                if (input == null) {
+                    // Dialog belum tampil: nama dialog akan memakai ini.
+                    session.request.fileName = resolved;
+                    return;
+                }
+                if (!input.getText().toString()
+                        .equals(session.initialDialogName)) {
+                    return; // pengguna sudah mengubah nama sendiri
+                }
+                session.request.fileName = resolved;
+                session.initialDialogName = resolved;
+                input.setText(resolved);
+                input.setSelection(resolved.length());
+            }
+        });
+    }
+
+    private BlobSession sessionForToken(String token) {
+        synchronized (blobLock) {
+            BlobSession session = activeBlobSession;
+            if (session == null || token == null
+                    || !token.equals(session.token)) {
+                return null;
+            }
+            return session;
+        }
+    }
+
+    private boolean frameMatches(BlobSession session, int path,
+                                 String frameId) {
+        if (path != Logic.SRC_HELD_FRAME) return true;
+        return session.expectedFrameId != null
+                && session.expectedFrameId.equals(frameId);
+    }
+
+    /**
+     * Meta dari satu jalur: yang pertama mengunci jalur baca, jalur lain
+     * ditolak (dan diminta berhenti) agar isi berkas tidak tercampur.
+     */
+    private boolean onBlobMeta(int path, String frameId, String token,
+                               long size, String mime, String name,
+                               String sourceTag) {
+        BlobSession session = sessionForToken(token);
+        if (session == null) return false;
+        if (size < 0) {
+            onBlobPathFail(path, frameId, token, Logic.ERR_UNKNOWN);
+            return false;
+        }
+        boolean ok;
+        synchronized (blobLock) {
+            if (session.capture.state() != Logic.BlobFlow.CAPTURING) {
+                return false;
+            }
+            if (!frameMatches(session, path, frameId)) return false;
+            if (!Logic.acceptBlobMeta(session.lockedPath, path)) {
+                sendStopToFrame(session);
+                return false;
+            }
+            session.lockedPath = path;
+            if (path == Logic.SRC_HELD_FRAME) {
+                session.framePath = Logic.PATH_LOCKED;
+            } else {
+                session.mainPath = Logic.PATH_LOCKED;
+            }
+            int source = Logic.blobSourceFromTag(sourceTag);
+            session.capture.setSource(
+                    source != Logic.SRC_NONE ? source : path);
+            lastBlobChunkAt = System.currentTimeMillis();
+            ok = session.capture.meta(size, mime);
+        }
+        if (ok) updateNameFromPage(session, name);
+        else sendStopToFrame(session);
+        return ok;
+    }
+
+    private boolean onBlobChunk(int path, String frameId, String token,
+                                String base64Chunk) {
+        BlobSession session = sessionForToken(token);
+        // Potongan sah maks 256 KB -> base64 ~350 ribu karakter.
+        if (session == null || base64Chunk == null
+                || base64Chunk.length() > 400_000) {
+            return false;
+        }
+        synchronized (blobLock) {
+            if (session.lockedPath != path) return false;
+            if (!frameMatches(session, path, frameId)) return false;
+            lastBlobChunkAt = System.currentTimeMillis();
+            return session.capture.writeChunk(base64Chunk);
+        }
+    }
+
+    private void onBlobComplete(int path, String frameId, String token) {
+        BlobSession session = sessionForToken(token);
+        if (session == null) return;
+        synchronized (blobLock) {
+            if (session.lockedPath != path) return;
+            if (!frameMatches(session, path, frameId)) return;
+            lastBlobChunkAt = System.currentTimeMillis();
+            session.capture.captureComplete();
+        }
+    }
+
+    private void onBlobPathFail(int path, String frameId, String token,
+                                String code) {
+        BlobSession session = sessionForToken(token);
+        if (session == null) return;
+        String safeCode = sanitizeErrorCode(code);
+        boolean lockedFail = false;
+        synchronized (blobLock) {
+            if (!frameMatches(session, path, frameId)) return;
+            if (session.lockedPath == path) {
+                lockedFail = true;
+            } else if (session.lockedPath != Logic.SRC_NONE) {
+                return; // jalur lain sudah mengunci; kegagalan ini abaikan
+            } else if (path == Logic.SRC_HELD_FRAME) {
+                if (session.framePath == Logic.PATH_FAILED) return;
+                session.framePath = Logic.PATH_FAILED;
+                session.frameError = safeCode;
+            } else {
+                if (session.mainPath == Logic.PATH_FAILED) return;
+                session.mainPath = Logic.PATH_FAILED;
+                session.mainError = safeCode;
+            }
+        }
+        if (lockedFail) {
+            session.capture.captureFailed(
+                    Logic.formatBlobError(safeCode, null));
+            sendStopToFrame(session);
+        } else {
+            maybeStartFallback(session, path);
+        }
+    }
+
+    /** Hanya kode yang dikenal yang ditampilkan; teks halaman tidak lolos. */
+    private static String sanitizeErrorCode(String code) {
+        if (Logic.ERR_NO_HELD_BLOB.equals(code)
+                || Logic.ERR_BLOB_GONE.equals(code)
+                || Logic.ERR_TOO_LARGE.equals(code)
+                || Logic.ERR_CHUNK_WRITE.equals(code)
+                || Logic.ERR_WATCHDOG.equals(code)
+                || Logic.ERR_PAGE_CLOSED.equals(code)) {
+            return code;
+        }
+        return Logic.ERR_UNKNOWN;
+    }
+
+    private void clearBlobCapture(Downloads.BlobCapture capture) {
+        BlobSession session;
+        synchronized (blobLock) {
+            session = activeBlobSession;
+            if (activeBlobCapture == capture) {
+                activeBlobCapture = null;
+                activeBlobSession = null;
+            } else {
+                session = null;
+            }
+        }
+        // Minta frame berhenti mengirim (mis. pengguna menekan Batal).
+        if (session != null && session.capture == capture) {
+            sendStopToFrame(session);
+        }
+    }
+
+    /**
+     * Jembatan blob jalur frame utama -> aplikasi. Halaman mana pun bisa
+     * MELIHAT objek ini, tetapi hanya potongan dengan token acak
+     * tangkapan aktif yang diterima, dan token itu hanya diketahui skrip
+     * yang kita suntikkan untuk blob yang baru pengguna klik unduhnya.
      */
     private class BlobBridge {
         @JavascriptInterface
+        public boolean meta(String token, long size, String mime,
+                            String name, String source) {
+            return onBlobMeta(Logic.SRC_HELD_MAIN, null, token, size, mime,
+                    name, source);
+        }
+
+        @JavascriptInterface
         public boolean chunk(String token, String base64Chunk) {
-            Downloads.BlobSink sink = activeBlobSink;
-            if (sink == null || token == null || !token.equals(activeBlobToken)) {
-                return false;
-            }
-            lastBlobChunkAt = System.currentTimeMillis();
-            boolean ok = sink.writeChunk(base64Chunk);
-            if (!ok || sink.isDone()) {
-                activeBlobSink = null;
-                activeBlobToken = null;
-            }
-            return ok;
+            return onBlobChunk(Logic.SRC_HELD_MAIN, null, token, base64Chunk);
         }
 
         @JavascriptInterface
         public void complete(String token) {
-            Downloads.BlobSink sink = activeBlobSink;
-            if (sink == null || token == null || !token.equals(activeBlobToken)) {
-                return;
-            }
-            activeBlobSink = null;
-            activeBlobToken = null;
-            sink.complete();
+            onBlobComplete(Logic.SRC_HELD_MAIN, null, token);
         }
 
         @JavascriptInterface
-        public void fail(String token, String message) {
-            Downloads.BlobSink sink = activeBlobSink;
-            if (sink == null || token == null || !token.equals(activeBlobToken)) {
-                return;
-            }
-            activeBlobSink = null;
-            activeBlobToken = null;
-            sink.fail(message);
+        public void fail(String token, String code) {
+            onBlobPathFail(Logic.SRC_HELD_MAIN, null, token, code);
         }
     }
 

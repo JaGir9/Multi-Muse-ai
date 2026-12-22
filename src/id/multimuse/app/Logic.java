@@ -806,4 +806,405 @@ public final class Logic {
         }
         return out;
     }
+
+    /**
+     * Mesin status unduhan blob (v2.8): pembacaan blob dimulai SEGERA saat
+     * pengguna mengklik unduh (situs sering me-revoke blob URL sesaat
+     * setelah klik), sementara dialog konfirmasi tampil bersamaan.
+     * Berkas hanya disimpan ke Download setelah pengguna menekan Unduh;
+     * Batal membuang hasil tangkapan. Murni agar bisa dites di JVM.
+     */
+    public static final class BlobFlow {
+        public static final int CAPTURING = 0;
+        public static final int CAPTURED = 1;
+        public static final int FAILED = 2;
+        public static final int SAVING = 3;
+        public static final int SAVED = 4;
+        public static final int CANCELLED = 5;
+
+        /** Aksi yang harus dilakukan pemanggil setelah transisi. */
+        public static final int ACT_NONE = 0;
+        public static final int ACT_SAVE_NOW = 1;
+        public static final int ACT_WAIT = 2;
+        public static final int ACT_REJECT = 3;
+        public static final int ACT_DISCARD = 4;
+        public static final int ACT_FAIL = 5;
+
+        private int state = CAPTURING;
+        private boolean confirmed;
+
+        public int state() { return state; }
+        public boolean isConfirmed() { return confirmed; }
+        public boolean isTerminal() {
+            return state == FAILED || state == SAVED || state == CANCELLED;
+        }
+
+        /** Pengguna menekan Unduh pada dialog konfirmasi. */
+        public int confirm() {
+            if (state == CAPTURED) { confirmed = true; state = SAVING; return ACT_SAVE_NOW; }
+            if (state == CAPTURING) { confirmed = true; return ACT_WAIT; }
+            return ACT_REJECT;
+        }
+
+        /** Seluruh blob selesai dibaca ke berkas sementara. */
+        public int captureComplete() {
+            if (state != CAPTURING) return ACT_NONE;
+            if (confirmed) { state = SAVING; return ACT_SAVE_NOW; }
+            state = CAPTURED;
+            return ACT_NONE;
+        }
+
+        /** Pembacaan blob gagal (sudah di-revoke, terlalu besar, dll). */
+        public int captureFailed() {
+            if (isTerminal() || state == SAVING) return ACT_NONE;
+            state = FAILED;
+            return confirmed ? ACT_FAIL : ACT_NONE;
+        }
+
+        /** Pengguna menekan Batal / menutup dialog sebelum konfirmasi. */
+        public int cancel() {
+            if (confirmed || isTerminal()) return ACT_NONE;
+            state = CANCELLED;
+            return ACT_DISCARD;
+        }
+
+        public int saveComplete() {
+            if (state != SAVING) return ACT_NONE;
+            state = SAVED;
+            return ACT_NONE;
+        }
+
+        public int saveFailed() {
+            if (state != SAVING) return ACT_NONE;
+            state = FAILED;
+            return ACT_FAIL;
+        }
+    }
+
+    // ---------- v2.9: hook penahan blob + diagnostik tahap ----------
+    // v2.8 masih gagal di HP fisik: situs dapat me-revoke blob URL secara
+    // sinkron tepat setelah a.click(), SEBELUM DownloadListener /
+    // evaluateJavascript sempat membaca, atau blob dibuat di iframe
+    // sehingga fetch dari frame utama ditolak. v2.9 memasang hook SEBELUM
+    // halaman membuat blob (document-start script): hook membungkus
+    // URL.createObjectURL/revokeObjectURL dan MENAHAN referensi Blob di
+    // map URL->Blob, jadi revoke oleh situs tidak membunuh Blob yang
+    // sedang kita pegang. Perilaku situs tidak diubah (fungsi asli tetap
+    // dipanggil, URL asli tetap dikembalikan). Isi berkas TIDAK dikirim ke
+    // aplikasi sebelum pengguna mengklik unduh dan aplikasi memintanya
+    // dengan token acak untuk URL blob persis yang diklik.
+    // Bagian di bawah ini murni (tanpa Android) dan dicerminkan persis
+    // oleh skrip hook di BlobScripts.java; keduanya diuji.
+
+    /** Maks blob yang ditahan hook per dokumen/frame. */
+    public static final int MAX_HELD_BLOBS = 24;
+    /** Blob tertahan kedaluwarsa setelah 30 menit (tidak ditahan selamanya). */
+    public static final long HELD_BLOB_TTL_MS = 30L * 60 * 1000;
+    /** Ukuran potongan baca blob ke cache privat: 256 KB. */
+    public static final int BLOB_CHUNK_BYTES = 262144;
+    /** Batas total ukuran berkas blob yang akan dibaca: 1 GB. */
+    public static final long MAX_BLOB_READ_BYTES = 1024L * 1024 * 1024;
+    /** Jendela kecocokan pemberitahuan klik hook dengan DownloadListener. */
+    public static final long CLICK_NOTICE_WINDOW_MS = 15_000;
+
+    /**
+     * Antrean blob tertahan (model murni dari map di hook JS):
+     * - createObjectURL menahan referensi Blob (ukuran dicatat, data
+     *   tidak disalin);
+     * - revokeObjectURL oleh situs TIDAK menghapus tahanannya, hanya
+     *   menandai revoked — inilah inti perbaikan v2.9;
+     * - eviksi: entri kedaluwarsa (TTL) dibuang lebih dulu, lalu yang
+     *   paling lama sampai jumlah <= MAX_HELD_BLOBS;
+     * - blob yang sama dibuat ulang dengan URL baru = entri terpisah.
+     */
+    public static final class HeldBlobs {
+        public static final class Entry {
+            public final String url;
+            public final long size;
+            public final long createdAtMs;
+            public boolean revoked;
+
+            Entry(String url, long size, long createdAtMs) {
+                this.url = url;
+                this.size = size;
+                this.createdAtMs = createdAtMs;
+            }
+        }
+
+        private final java.util.LinkedHashMap<String, Entry> map =
+                new java.util.LinkedHashMap<>();
+
+        /** Tahan blob baru; mengembalikan URL yang tereviksi (bila ada). */
+        public java.util.List<String> hold(String url, long size, long nowMs) {
+            java.util.List<String> evicted = prune(nowMs);
+            if (url == null || url.isEmpty()) return evicted;
+            map.remove(url); // URL sama dibuat ulang: posisi jadi paling baru
+            map.put(url, new Entry(url, Math.max(0, size), nowMs));
+            while (map.size() > MAX_HELD_BLOBS) {
+                String oldest = map.keySet().iterator().next();
+                map.remove(oldest);
+                evicted.add(oldest);
+            }
+            return evicted;
+        }
+
+        /** Situs me-revoke: tandai saja, tahanannya tetap hidup. */
+        public boolean revoke(String url) {
+            Entry e = url == null ? null : map.get(url);
+            if (e == null) return false;
+            e.revoked = true;
+            return true;
+        }
+
+        /** Ambil blob tertahan; null bila tidak ada / sudah kedaluwarsa. */
+        public Entry get(String url, long nowMs) {
+            prune(nowMs);
+            return url == null ? null : map.get(url);
+        }
+
+        public boolean contains(String url, long nowMs) {
+            return get(url, nowMs) != null;
+        }
+
+        /** Buang yang kedaluwarsa; mengembalikan URL yang dibuang. */
+        public java.util.List<String> prune(long nowMs) {
+            java.util.List<String> evicted = new java.util.ArrayList<>();
+            java.util.Iterator<java.util.Map.Entry<String, Entry>> it =
+                    map.entrySet().iterator();
+            while (it.hasNext()) {
+                Entry e = it.next().getValue();
+                if (nowMs - e.createdAtMs > HELD_BLOB_TTL_MS) {
+                    it.remove();
+                    evicted.add(e.url);
+                }
+            }
+            return evicted;
+        }
+
+        public int size() { return map.size(); }
+
+        public long totalHeldBytes() {
+            long total = 0;
+            for (Entry e : map.values()) total += e.size;
+            return total;
+        }
+    }
+
+    // Sumber baca blob, urutan prioritas v2.9.
+    public static final int SRC_NONE = 0;
+    /** Blob tertahan hook di frame asal klik (termasuk iframe). */
+    public static final int SRC_HELD_FRAME = 1;
+    /** Blob tertahan hook di frame utama. */
+    public static final int SRC_HELD_MAIN = 2;
+    /** fetch(blobUrl) dari frame utama (cara v2.8). */
+    public static final int SRC_FETCH = 3;
+    /** XMLHttpRequest blob dari frame utama (cadangan terakhir). */
+    public static final int SRC_XHR = 4;
+
+    public static String blobSourceLabel(int source) {
+        switch (source) {
+            case SRC_HELD_FRAME: return "salinan tertahan di halaman (frame asal)";
+            case SRC_HELD_MAIN: return "salinan tertahan di halaman";
+            case SRC_FETCH: return "fetch dari halaman";
+            case SRC_XHR: return "XHR dari halaman";
+            default: return "belum diketahui";
+        }
+    }
+
+    public static int blobSourceFromTag(String tag) {
+        if ("held-frame".equals(tag)) return SRC_HELD_FRAME;
+        if ("held".equals(tag)) return SRC_HELD_MAIN;
+        if ("fetch".equals(tag)) return SRC_FETCH;
+        if ("xhr".equals(tag)) return SRC_XHR;
+        return SRC_NONE;
+    }
+
+    // Keadaan tiap jalur baca (frame asal via pesan, frame utama via bridge).
+    public static final int PATH_NOT_STARTED = 0;
+    public static final int PATH_RUNNING = 1;
+    public static final int PATH_LOCKED = 2;   // meta diterima, jalur ini yang membaca
+    public static final int PATH_FAILED = 3;
+
+    /**
+     * Jalur mana yang dimulai duluan saat DownloadListener berbunyi:
+     * bila hook sudah memberi tahu frame asal kliknya, baca dari frame itu
+     * (satu-satunya yang pasti memegang blob iframe); bila tidak, baca
+     * dari frame utama segera (hook tertahan -> fetch -> XHR di dalam
+     * skrip) sambil menunggu pemberitahuan klik yang mungkin terlambat.
+     */
+    public static int firstBlobPath(boolean hasClickFrame) {
+        return hasClickFrame ? SRC_HELD_FRAME : SRC_HELD_MAIN;
+    }
+
+    /**
+     * Meta pertama yang masuk mengunci jalur baca; meta/potongan dari
+     * jalur lain setelah itu ditolak agar isi berkas tidak tercampur.
+     */
+    public static boolean acceptBlobMeta(int lockedPath, int incomingPath) {
+        return lockedPath == SRC_NONE || lockedPath == incomingPath;
+    }
+
+    /**
+     * Tangkapan baru dinyatakan gagal bila SEMUA jalur yang mungkin sudah
+     * gagal: jalur frame dan jalur frame-utama. Jalur yang belum dimulai
+     * masih bisa dimulai (pemberitahuan klik terlambat / cadangan setelah
+     * jalur pertama gagal), jadi belum boleh menyerah.
+     */
+    public static boolean shouldFailCapture(int framePathState,
+                                            int mainPathState) {
+        return framePathState == PATH_FAILED
+                && mainPathState == PATH_FAILED;
+    }
+
+    /** Setelah satu jalur gagal, jalur cadangan yang belum jalan dimulai. */
+    public static boolean shouldStartFallback(int failedPathState,
+                                              int otherPathState) {
+        return failedPathState == PATH_FAILED
+                && otherPathState == PATH_NOT_STARTED;
+    }
+
+    // Tahap kegagalan untuk diagnostik yang bisa di-screenshot pengguna.
+    public static final int STAGE_CAPTURE = 1; // menangkap berkas dari halaman
+    public static final int STAGE_SAVE = 2;    // menyimpan ke Download/Multi Muse
+
+    public static String stageLabel(int stage) {
+        return stage == STAGE_SAVE
+                ? "menyimpan ke folder " + "Download/Multi Muse"
+                : "menangkap berkas dari halaman";
+    }
+
+    // Kode error singkat (tanpa token/cookie/isi berkas).
+    public static final String ERR_NO_HELD_BLOB = "NO_HELD_BLOB";
+    public static final String ERR_BLOB_GONE = "BLOB_GONE";
+    public static final String ERR_TOO_LARGE = "TOO_LARGE";
+    public static final String ERR_CHUNK_WRITE = "CHUNK_WRITE";
+    public static final String ERR_WATCHDOG = "WATCHDOG_TIMEOUT";
+    public static final String ERR_PAGE_CLOSED = "PAGE_CLOSED";
+    public static final String ERR_SAVE = "SAVE_FAILED";
+    public static final String ERR_CACHE = "CACHE_FAILED";
+    public static final String ERR_UNKNOWN = "UNKNOWN";
+
+    public static int stageForErrorCode(String code) {
+        if (ERR_SAVE.equals(code)) return STAGE_SAVE;
+        return STAGE_CAPTURE;
+    }
+
+    /** Penjelasan singkat per kode, Bahasa Indonesia polos. */
+    public static String errorCodeExplanation(String code) {
+        if (code == null) code = ERR_UNKNOWN;
+        switch (code) {
+            case ERR_NO_HELD_BLOB:
+                return "salinan berkas tidak tertahan di halaman (hook belum "
+                        + "terpasang saat berkas dibuat, berkas dibuat di "
+                        + "frame origin lain, atau tahanannya sudah "
+                        + "kedaluwarsa/tereviksi).";
+            case ERR_BLOB_GONE:
+                return "berkas dari halaman sudah dilepas (di-revoke) "
+                        + "sebelum sempat dibaca.";
+            case ERR_TOO_LARGE:
+                return "berkas melebihi batas baca "
+                        + formatSize(MAX_BLOB_READ_BYTES) + ".";
+            case ERR_CHUNK_WRITE:
+                return "gagal menulis potongan berkas ke cache privat "
+                        + "aplikasi (penyimpanan mungkin penuh).";
+            case ERR_WATCHDOG:
+                return "halaman berhenti mengirim berkas.";
+            case ERR_PAGE_CLOSED:
+                return "layar akun ditutup sebelum berkas selesai dibaca.";
+            case ERR_SAVE:
+                return "berkas sudah tertangkap, tetapi gagal ditulis ke "
+                        + "folder tujuan (izin/penyimpanan).";
+            case ERR_CACHE:
+                return "cache privat aplikasi tidak dapat disiapkan.";
+            default:
+                return "penyebab tidak dikenal.";
+        }
+    }
+
+    /**
+     * Pesan gagal akhir: menyebut tahap + kode singkat yang bisa
+     * di-screenshot, tanpa token/cookie/isi berkas. secondaryCode boleh
+     * null/kosong/sama dengan primaryCode.
+     */
+    public static String formatBlobError(String primaryCode,
+                                         String secondaryCode) {
+        String primary = primaryCode == null || primaryCode.isEmpty()
+                ? ERR_UNKNOWN : primaryCode;
+        StringBuilder sb = new StringBuilder();
+        sb.append("Gagal pada tahap ")
+                .append(stageLabel(stageForErrorCode(primary)))
+                .append(" [kode: ").append(primary);
+        if (secondaryCode != null && !secondaryCode.isEmpty()
+                && !secondaryCode.equals(primary)) {
+            sb.append(" + ").append(secondaryCode);
+        }
+        sb.append("]: ").append(errorCodeExplanation(primary));
+        if (stageForErrorCode(primary) == STAGE_CAPTURE) {
+            sb.append(" Ketuk tombol unduh berkas itu lagi di halaman "
+                    + "untuk membuat salinan baru.");
+        } else {
+            sb.append(" Coba unduh lagi; bila tetap gagal, periksa ruang "
+                    + "penyimpanan HP.");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Origin yang boleh menerima hook + kanal pesan blob: muse.ai dan
+     * subdomain-nya saja. Origin lain (penyedia login, situs lain) tidak
+     * dipasangi hook dan tidak bisa memakai kanal pesan; unduhan blob dari
+     * sana tetap dicoba lewat fetch/XHR frame utama seperti v2.8.
+     */
+    public static java.util.List<String> museOriginRules() {
+        return java.util.Arrays.asList(
+                "https://muse.ai", "https://*.muse.ai");
+    }
+
+    public static boolean isMuseHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase();
+        return h.equals("muse.ai") || h.endsWith(".muse.ai");
+    }
+
+    /** URL https di muse.ai / subdomain-nya? (untuk suntikan cadangan) */
+    public static boolean isMuseOriginUrl(String url) {
+        if (url == null) return false;
+        String lower = url.trim().toLowerCase();
+        if (!lower.startsWith("https://")) return false;
+        return isMuseHost(hostOf(url));
+    }
+
+    /**
+     * Pemberitahuan klik dari hook cocok dengan unduhan yang baru berbunyi
+     * bila URL blob-nya persis sama dan umurnya masih dalam jendela.
+     */
+    public static boolean clickNoticeMatches(String noticeUrl, long noticeAtMs,
+                                             String downloadUrl, long nowMs) {
+        if (noticeUrl == null || downloadUrl == null) return false;
+        if (!noticeUrl.equals(downloadUrl)) return false;
+        long age = nowMs - noticeAtMs;
+        return age >= -5_000 && age <= CLICK_NOTICE_WINDOW_MS;
+    }
+
+    /**
+     * Nama berkas blob: atribut download dari klik anchor (nama asli dari
+     * situs, mis. "Laporan.xlsx") menang atas Content-Disposition, lalu
+     * nama generik. Sanitasi tetap berlaku; ekstensi dilengkapi dari mime
+     * bila nama asli tidak punya ekstensi.
+     */
+    public static String resolveBlobFileName(String clickDownloadName,
+                                             String disposition,
+                                             String mime,
+                                             String fallbackBase) {
+        String name = sanitizeFileName(clickDownloadName);
+        if (name.isEmpty()) {
+            return resolveDownloadFileName("blob:internal", disposition,
+                    mime, fallbackBase);
+        }
+        String ext = extensionForMime(mime);
+        if (extensionOf(name).isEmpty() && !ext.isEmpty()) {
+            name = name + "." + ext;
+        }
+        return name;
+    }
 }

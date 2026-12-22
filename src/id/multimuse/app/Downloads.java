@@ -73,7 +73,7 @@ public final class Downloads {
     private static final String KEY_RECORDS = "downloads_v1";
     private static final String CHANNEL_ID = "unduhan";
     private static final int MAX_REDIRECTS = 5;
-    private static final long MAX_BLOB_BYTES = 1024L * 1024 * 1024; // 1 GB
+    private static final long MAX_BLOB_BYTES = Logic.MAX_BLOB_READ_BYTES; // 1 GB
     private static final long MAX_DATA_BYTES = 256L * 1024 * 1024;  // 256 MB
 
     private static final ExecutorService EXECUTOR =
@@ -115,7 +115,7 @@ public final class Downloads {
 
     // ---------- titik masuk ----------
 
-    /** Mulai unduhan http/https atau data:. blob: lewat {@link BlobSink}. */
+    /** Mulai unduhan http/https atau data:. blob: lewat {@link BlobCapture}. */
     public static void start(Context context, Request request, Callback callback) {
         Context app = context.getApplicationContext();
         ACTIVE.incrementAndGet();
@@ -368,83 +368,251 @@ public final class Downloads {
     // ---------- blob: lewat JS bridge (hanya blob yang pengguna klik) ----------
 
     /**
-     * Penampung blob: LoginActivity menyuntikkan skrip kecil yang membaca
-     * blob yang baru saja pengguna klik tombol download-nya, lalu mengirim
-     * potongan base64 ke bridge. Token acak per unduhan memastikan hanya
-     * potongan untuk unduhan itu yang diterima. Batas 1 GB.
+     * Penangkap blob (v2.8, diperkuat v2.9): pembacaan dimulai SEGERA
+     * saat pengguna mengklik unduh, dari salinan Blob yang ditahan hook
+     * document-start (lihat BlobScripts) atau cadangan fetch/XHR.
+     * Potongan base64 256 KB bertoken ditulis ke berkas sementara
+     * privat (cache aplikasi) selagi dialog konfirmasi tampil. Berkas
+     * hanya dipindah ke Download/Multi Muse setelah pengguna menekan
+     * Unduh; Batal menghapus berkas sementara. Batas baca 1 GB.
+     * Kegagalan menyebut tahap + kode singkat (Logic.formatBlobError)
+     * agar bisa di-screenshot; tanpa token/cookie/isi berkas.
      */
-    public static final class BlobSink {
+    public static final class BlobCapture {
         private final Context app;
         private final Request request;
-        private final Callback callback;
+        private final Logic.BlobFlow flow = new Logic.BlobFlow();
         private final int notifId;
-        private Dest dest;
+        private File tempFile;
+        private OutputStream tempOut;
         private long written;
-        private boolean done;
+        private long total = -1;
+        private String failure;
+        private int source = Logic.SRC_NONE;
+        private Callback callback;
+        private boolean activeCounted;
         private long lastProgressAt;
 
-        public BlobSink(Context context, Request request, Callback callback) {
+        public BlobCapture(Context context, Request request) {
             this.app = context.getApplicationContext();
             this.request = request;
-            this.callback = callback;
             this.notifId = NEXT_NOTIF_ID.incrementAndGet();
         }
 
         public synchronized void begin() throws Exception {
-            dest = openDest(app, request.fileName, request.mime);
-            ACTIVE.incrementAndGet();
-            notifyProgress(app, notifId, dest.finalName, 0, -1);
-            toast(app, "Mengunduh " + dest.finalName + "…");
+            File dir = new File(app.getCacheDir(), "blob-capture");
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw new DownloadException(
+                        Logic.formatBlobError(Logic.ERR_CACHE, null));
+            }
+            tempFile = File.createTempFile("capture-", ".tmp", dir);
+            tempOut = new FileOutputStream(tempFile);
         }
 
-        /** @return false bila melebihi batas / sudah selesai. */
+        /** Metadata dari halaman: ukuran + mime blob yang sebenarnya. */
+        public synchronized boolean meta(long size, String mime) {
+            if (flow.state() != Logic.BlobFlow.CAPTURING) return false;
+            if (size > MAX_BLOB_BYTES) {
+                captureFailed(Logic.formatBlobError(Logic.ERR_TOO_LARGE, null)
+                        + " Ukuran berkas " + Logic.formatSize(size) + ".");
+                return false;
+            }
+            total = size;
+            String m = normalizeMime(mime);
+            if (!m.isEmpty() && !"application/octet-stream".equals(m)) {
+                request.mime = m;
+            }
+            if (size > 0) request.contentLength = size;
+            return true;
+        }
+
+        /** @return false bila melebihi batas / sudah selesai / dibatalkan. */
         public synchronized boolean writeChunk(String base64Chunk) {
-            if (done || dest == null) return false;
+            if (flow.state() != Logic.BlobFlow.CAPTURING || tempOut == null) {
+                return false;
+            }
             try {
                 byte[] decoded = Base64.decode(base64Chunk, Base64.DEFAULT);
                 written += decoded.length;
                 if (written > MAX_BLOB_BYTES) {
-                    fail("Berkas terlalu besar untuk diunduh lewat halaman "
-                            + "(batas " + Logic.formatSize(MAX_BLOB_BYTES) + ").");
+                    captureFailed(Logic.formatBlobError(
+                            Logic.ERR_TOO_LARGE, null));
                     return false;
                 }
-                dest.out.write(decoded);
-                long now = System.currentTimeMillis();
-                if (now - lastProgressAt > 700) {
-                    lastProgressAt = now;
-                    notifyProgress(app, notifId, dest.finalName, written, -1);
+                tempOut.write(decoded);
+                if (flow.isConfirmed()) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastProgressAt > 700) {
+                        lastProgressAt = now;
+                        notifyProgress(app, notifId, request.fileName,
+                                written, total);
+                    }
                 }
                 return true;
             } catch (Exception e) {
-                fail("Gagal menulis berkas: " + friendly(e));
+                captureFailed(Logic.formatBlobError(
+                        Logic.ERR_CHUNK_WRITE, null)
+                        + " Detail: " + friendly(e));
                 return false;
             }
         }
 
-        public synchronized void complete() {
-            if (done || dest == null) return;
-            done = true;
-            try {
-                dest.out.flush();
-                finishSuccess(app, notifId, request, dest, written, callback);
-            } catch (Exception e) {
-                dest.abort(app);
-                finishFail(app, notifId, request,
-                        "Gagal menyelesaikan unduhan: " + friendly(e), callback);
+        /** Seluruh blob terbaca. Simpan bila pengguna sudah konfirmasi. */
+        public synchronized void captureComplete() {
+            if (flow.state() != Logic.BlobFlow.CAPTURING) return;
+            if (total >= 0 && written != total) {
+                captureFailed(Logic.formatBlobError(
+                        Logic.ERR_CHUNK_WRITE, null)
+                        + " Detail: terbaca " + Logic.formatSize(written)
+                        + " dari " + Logic.formatSize(total) + ".");
+                return;
             }
-            dest = null;
+            closeTemp();
+            if (flow.captureComplete() == Logic.BlobFlow.ACT_SAVE_NOW) {
+                saveAsync();
+            }
         }
 
-        public synchronized void fail(String message) {
-            if (done) return;
-            done = true;
-            if (dest != null) dest.abort(app);
-            dest = null;
-            finishFail(app, notifId, request, message, callback);
+        /** Pembacaan gagal; sebelum konfirmasi hanya dicatat untuk dialog. */
+        public synchronized void captureFailed(String message) {
+            if (flow.isTerminal()) return;
+            failure = message;
+            closeTemp();
+            int act = flow.captureFailed();
+            if (act == Logic.BlobFlow.ACT_FAIL) {
+                deleteTemp();
+                finishFailCounted(message);
+            } else {
+                deleteTemp();
+            }
         }
 
-        public synchronized boolean isDone() {
-            return done;
+        /**
+         * Pengguna menekan Unduh. Mengembalikan false bila tangkapan sudah
+         * gagal/dibatalkan (dialog menampilkan alasannya).
+         */
+        public synchronized boolean confirm(String finalName, Callback cb) {
+            request.fileName = finalName;
+            callback = cb;
+            int act = flow.confirm();
+            if (act == Logic.BlobFlow.ACT_REJECT) return false;
+            ACTIVE.incrementAndGet();
+            activeCounted = true;
+            notifyProgress(app, notifId, request.fileName, written, total);
+            toast(app, "Mengunduh " + request.fileName + "…");
+            if (act == Logic.BlobFlow.ACT_SAVE_NOW) saveAsync();
+            return true;
+        }
+
+        /** Batal sebelum konfirmasi: hentikan, hapus berkas sementara. */
+        public synchronized void cancel() {
+            if (flow.cancel() != Logic.BlobFlow.ACT_DISCARD) return;
+            closeTemp();
+            deleteTemp();
+        }
+
+        /** Layar akun ditutup di tengah pembacaan/simpan. */
+        public synchronized void abortForPageClosed() {
+            if (flow.isTerminal()) return;
+            // Sudah tertangkap utuh dan sedang disimpan: halaman tidak
+            // lagi dibutuhkan, biarkan penyimpanan selesai.
+            if (flow.state() == Logic.BlobFlow.SAVING) return;
+            if (!flow.isConfirmed()) {
+                cancel();
+                return;
+            }
+            failure = Logic.formatBlobError(Logic.ERR_PAGE_CLOSED, null);
+            closeTemp();
+            flow.captureFailed();
+            if (flow.state() == Logic.BlobFlow.SAVING) flow.saveFailed();
+            deleteTemp();
+            finishFailCounted(failure);
+        }
+
+        public synchronized int state() { return flow.state(); }
+        public synchronized long bytes() { return written; }
+        public synchronized long total() { return total; }
+        public synchronized String failure() { return failure; }
+        /** Sumber baca yang mengunci tangkapan (untuk info dialog). */
+        public synchronized void setSource(int source) {
+            this.source = source;
+        }
+        public synchronized int source() { return source; }
+        public synchronized boolean isDone() { return flow.isTerminal(); }
+        public Request request() { return request; }
+
+        private void saveAsync() {
+            final File src = tempFile;
+            EXECUTOR.execute(() -> {
+                Dest dest = null;
+                try {
+                    synchronized (BlobCapture.this) {
+                        dest = openDest(app, request.fileName, request.mime);
+                    }
+                    final Dest d = dest;
+                    long copied;
+                    try (InputStream in = new java.io.FileInputStream(src)) {
+                        copied = copyStream(in, d.out, written,
+                                (done, t) -> notifyProgress(
+                                        app, notifId, d.finalName, done, t));
+                    }
+                    if (copied != written) {
+                        throw new DownloadException(
+                                "berkas sementara tidak terbaca utuh ("
+                                + Logic.formatSize(copied) + " dari "
+                                + Logic.formatSize(written) + ")");
+                    }
+                    synchronized (BlobCapture.this) {
+                        flow.saveComplete();
+                        deleteTemp();
+                    }
+                    finishSuccess(app, notifId, request, dest, copied, callback);
+                    synchronized (BlobCapture.this) { activeCounted = false; }
+                } catch (Exception e) {
+                    if (dest != null) dest.abort(app);
+                    String detail = e instanceof DownloadException
+                            ? e.getMessage() : friendly(e);
+                    String msg = Logic.formatBlobError(Logic.ERR_SAVE, null)
+                            + " Detail: " + detail;
+                    synchronized (BlobCapture.this) {
+                        failure = msg;
+                        flow.saveFailed();
+                        deleteTemp();
+                    }
+                    finishFailCounted(msg);
+                }
+            });
+        }
+
+        private void finishFailCounted(String message) {
+            // finishFail mengurangi ACTIVE; pastikan hanya sekali terhitung.
+            boolean counted;
+            synchronized (this) {
+                counted = activeCounted;
+                activeCounted = false;
+            }
+            if (counted) {
+                finishFail(app, notifId, request, message, callback);
+            } else if (callback != null) {
+                // Belum pernah terhitung (seharusnya tidak terjadi setelah
+                // konfirmasi); tetap laporkan ke pemanggil.
+                Callback cb = callback;
+                new Handler(Looper.getMainLooper())
+                        .post(() -> cb.onFail(request, message));
+            }
+        }
+
+        private void closeTemp() {
+            try { if (tempOut != null) tempOut.close(); } catch (Exception ignored) {}
+            tempOut = null;
+        }
+
+        private void deleteTemp() {
+            if (tempFile != null) {
+                //noinspection ResultOfMethodCallIgnored
+                tempFile.delete();
+                tempFile = null;
+            }
         }
     }
 

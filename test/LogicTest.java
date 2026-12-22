@@ -342,6 +342,226 @@ public class LogicTest {
         eq(antreanLama, java.util.Arrays.asList(1L, 2L, 3L),
                 "antrean perintah lama tetap urutan sejarahnya");
 
+
+        // v2.8: blob dibaca segera, dialog konfirmasi bersamaan.
+        Logic.BlobFlow bf1 = new Logic.BlobFlow();
+        eq(bf1.captureComplete(), Logic.BlobFlow.ACT_NONE,
+                "blob tertangkap sebelum konfirmasi: belum disimpan");
+        eq(bf1.state(), Logic.BlobFlow.CAPTURED, "status tertangkap");
+        eq(bf1.confirm(), Logic.BlobFlow.ACT_SAVE_NOW,
+                "konfirmasi setelah tertangkap: simpan sekarang");
+        eq(bf1.saveComplete(), Logic.BlobFlow.ACT_NONE, "simpan selesai");
+        eq(bf1.state(), Logic.BlobFlow.SAVED, "status tersimpan");
+
+        Logic.BlobFlow bf2 = new Logic.BlobFlow();
+        eq(bf2.confirm(), Logic.BlobFlow.ACT_WAIT,
+                "konfirmasi saat masih membaca: tunggu");
+        eq(bf2.captureComplete(), Logic.BlobFlow.ACT_SAVE_NOW,
+                "bacaan selesai setelah konfirmasi: langsung simpan");
+
+        Logic.BlobFlow bf3 = new Logic.BlobFlow();
+        eq(bf3.cancel(), Logic.BlobFlow.ACT_DISCARD,
+                "batal sebelum konfirmasi: buang tangkapan");
+        eq(bf3.captureComplete(), Logic.BlobFlow.ACT_NONE,
+                "potongan setelah batal diabaikan");
+        eq(bf3.confirm(), Logic.BlobFlow.ACT_REJECT,
+                "konfirmasi setelah batal ditolak");
+
+        Logic.BlobFlow bf4 = new Logic.BlobFlow();
+        eq(bf4.captureFailed(), Logic.BlobFlow.ACT_NONE,
+                "gagal sebelum konfirmasi: tampil di dialog saja");
+        eq(bf4.confirm(), Logic.BlobFlow.ACT_REJECT,
+                "konfirmasi blob gagal ditolak");
+
+        Logic.BlobFlow bf5 = new Logic.BlobFlow();
+        eq(bf5.confirm(), Logic.BlobFlow.ACT_WAIT, "konfirmasi dulu");
+        eq(bf5.captureFailed(), Logic.BlobFlow.ACT_FAIL,
+                "gagal setelah konfirmasi: notifikasi gagal");
+        eq(bf5.cancel(), Logic.BlobFlow.ACT_NONE,
+                "batal setelah konfirmasi tidak membatalkan simpan");
+
+
+        // ---- v2.9: hook penahan blob ----
+        // Inti perbaikan: revoke oleh situs TIDAK membunuh tahanan.
+        Logic.HeldBlobs held = new Logic.HeldBlobs();
+        held.hold("blob:https://muse.ai/aaa", 12345, now);
+        eq(held.contains("blob:https://muse.ai/aaa", now), true,
+                "blob tertahan setelah dibuat");
+        eq(held.revoke("blob:https://muse.ai/aaa"), true,
+                "revoke situs tercatat");
+        eq(held.contains("blob:https://muse.ai/aaa", now + 1000), true,
+                "blob tetap tertahan SETELAH revoke sinkron situs");
+        eq(held.get("blob:https://muse.ai/aaa", now + 1000).revoked, true,
+                "tanda revoked tersimpan");
+        eq(held.get("blob:https://muse.ai/aaa", now + 1000).size, 12345L,
+                "ukuran blob tertahan tercatat");
+        eq(held.revoke("blob:https://muse.ai/tidak-ada"), false,
+                "revoke URL asing diabaikan");
+        eq(held.contains("blob:https://muse.ai/tidak-ada", now), false,
+                "URL asing tidak tertahan");
+
+        // TTL: tahanan kedaluwarsa, tidak ditahan selamanya.
+        eq(held.contains("blob:https://muse.ai/aaa",
+                now + Logic.HELD_BLOB_TTL_MS - 1), true,
+                "masih tertahan sebelum TTL habis");
+        eq(held.contains("blob:https://muse.ai/aaa",
+                now + Logic.HELD_BLOB_TTL_MS + 1), false,
+                "kedaluwarsa setelah TTL");
+        eq(held.size(), 0, "entri kedaluwarsa dibuang");
+
+        // Eviksi jumlah: maks MAX_HELD_BLOBS, paling lama keluar duluan.
+        Logic.HeldBlobs many = new Logic.HeldBlobs();
+        for (int i = 0; i < Logic.MAX_HELD_BLOBS + 5; i++) {
+            many.hold("blob:https://muse.ai/" + i, 100, now + i);
+        }
+        eq(many.size(), Logic.MAX_HELD_BLOBS, "jumlah tahanan dibatasi");
+        eq(many.contains("blob:https://muse.ai/0", now + 100), false,
+                "blob paling lama tereviksi");
+        eq(many.contains("blob:https://muse.ai/4", now + 100), false,
+                "lima tertua tereviksi");
+        eq(many.contains("blob:https://muse.ai/5", now + 100), true,
+                "blob keenam masih tertahan");
+        eq(many.contains("blob:https://muse.ai/"
+                + (Logic.MAX_HELD_BLOBS + 4), now + 100), true,
+                "blob terbaru tertahan");
+        // URL yang sama ditahan ulang menjadi paling baru (tidak tereviksi).
+        many.hold("blob:https://muse.ai/5", 200, now + 200);
+        many.hold("blob:https://muse.ai/baru", 100, now + 201);
+        eq(many.contains("blob:https://muse.ai/5", now + 202), true,
+                "ditahan ulang = paling baru, selamat dari eviksi");
+        eq(many.contains("blob:https://muse.ai/6", now + 202), false,
+                "yang kini tertua tereviksi");
+        eq(many.totalHeldBytes() > 0, true, "total byte tertahan terhitung");
+
+        // Pemilihan sumber baca: frame asal klik duluan, lalu frame utama.
+        eq(Logic.firstBlobPath(true), Logic.SRC_HELD_FRAME,
+                "ada frame asal klik: baca dari frame itu");
+        eq(Logic.firstBlobPath(false), Logic.SRC_HELD_MAIN,
+                "tanpa frame asal: baca frame utama segera");
+        eq(Logic.blobSourceFromTag("held-frame"), Logic.SRC_HELD_FRAME,
+                "tag held-frame");
+        eq(Logic.blobSourceFromTag("held"), Logic.SRC_HELD_MAIN, "tag held");
+        eq(Logic.blobSourceFromTag("fetch"), Logic.SRC_FETCH, "tag fetch");
+        eq(Logic.blobSourceFromTag("xhr"), Logic.SRC_XHR, "tag xhr");
+        eq(Logic.blobSourceFromTag("aneh"), Logic.SRC_NONE, "tag asing");
+        eq(Logic.blobSourceLabel(Logic.SRC_HELD_FRAME)
+                .contains("tertahan"), true, "label sumber tertahan frame");
+
+        // Meta pertama mengunci jalur; jalur lain ditolak.
+        eq(Logic.acceptBlobMeta(Logic.SRC_NONE, Logic.SRC_HELD_FRAME), true,
+                "meta pertama diterima");
+        eq(Logic.acceptBlobMeta(Logic.SRC_HELD_FRAME, Logic.SRC_HELD_FRAME),
+                true, "meta jalur terkunci diterima");
+        eq(Logic.acceptBlobMeta(Logic.SRC_HELD_FRAME, Logic.SRC_HELD_MAIN),
+                false, "meta jalur lain ditolak setelah terkunci");
+        eq(Logic.acceptBlobMeta(Logic.SRC_HELD_MAIN, Logic.SRC_HELD_FRAME),
+                false, "kunci frame utama menolak frame asal terlambat");
+
+        // Gagal hanya bila kedua jalur gagal; cadangan dimulai setelah gagal.
+        eq(Logic.shouldFailCapture(Logic.PATH_FAILED, Logic.PATH_FAILED),
+                true, "kedua jalur gagal = tangkapan gagal");
+        eq(Logic.shouldFailCapture(Logic.PATH_FAILED, Logic.PATH_RUNNING),
+                false, "jalur lain masih jalan: belum menyerah");
+        eq(Logic.shouldFailCapture(Logic.PATH_NOT_STARTED, Logic.PATH_FAILED),
+                false, "jalur belum dimulai masih bisa dicoba");
+        eq(Logic.shouldFailCapture(Logic.PATH_LOCKED, Logic.PATH_FAILED),
+                false, "jalur terkunci tidak dinyatakan gagal");
+        eq(Logic.shouldStartFallback(Logic.PATH_FAILED,
+                Logic.PATH_NOT_STARTED), true,
+                "jalur gagal memulai cadangan");
+        eq(Logic.shouldStartFallback(Logic.PATH_FAILED, Logic.PATH_RUNNING),
+                false, "cadangan sudah jalan tidak dimulai ulang");
+        eq(Logic.shouldStartFallback(Logic.PATH_RUNNING,
+                Logic.PATH_NOT_STARTED), false,
+                "jalur masih jalan belum perlu cadangan");
+
+        // Tahap + kode error diagnostik (bisa di-screenshot).
+        eq(Logic.stageForErrorCode(Logic.ERR_NO_HELD_BLOB),
+                Logic.STAGE_CAPTURE, "NO_HELD_BLOB tahap menangkap");
+        eq(Logic.stageForErrorCode(Logic.ERR_BLOB_GONE),
+                Logic.STAGE_CAPTURE, "BLOB_GONE tahap menangkap");
+        eq(Logic.stageForErrorCode(Logic.ERR_SAVE), Logic.STAGE_SAVE,
+                "SAVE_FAILED tahap menyimpan");
+        String errCapture = Logic.formatBlobError(Logic.ERR_BLOB_GONE,
+                Logic.ERR_NO_HELD_BLOB);
+        eq(errCapture.contains("tahap menangkap berkas dari halaman"), true,
+                "pesan gagal menyebut tahap menangkap");
+        eq(errCapture.contains("[kode: BLOB_GONE + NO_HELD_BLOB]"), true,
+                "pesan gagal menyebut kedua kode");
+        eq(errCapture.contains("Ketuk tombol unduh"), true,
+                "pesan gagal menangkap memberi arahan ketuk lagi");
+        String errSave = Logic.formatBlobError(Logic.ERR_SAVE, null);
+        eq(errSave.contains("tahap menyimpan ke folder Download/Multi Muse"),
+                true, "pesan gagal menyebut tahap menyimpan");
+        eq(errSave.contains("[kode: SAVE_FAILED]"), true,
+                "pesan gagal menyimpan berkode");
+        eq(Logic.formatBlobError(null, null).contains("[kode: UNKNOWN]"),
+                true, "kode kosong jadi UNKNOWN");
+        eq(Logic.formatBlobError(Logic.ERR_TOO_LARGE, Logic.ERR_TOO_LARGE)
+                .contains("TOO_LARGE +"), false,
+                "kode sama tidak didobel");
+
+        // Origin hook: hanya muse.ai + subdomain, hanya https.
+        eq(Logic.museOriginRules(),
+                java.util.Arrays.asList("https://muse.ai",
+                        "https://*.muse.ai"),
+                "aturan origin hook tepat muse.ai");
+        eq(Logic.isMuseHost("muse.ai"), true, "host muse.ai");
+        eq(Logic.isMuseHost("app.muse.ai"), true, "subdomain muse.ai");
+        eq(Logic.isMuseHost("MUSE.AI"), true, "host huruf besar");
+        eq(Logic.isMuseHost("muse.ai.jahat.com"), false,
+                "muse.ai sebagai subdomain asing ditolak");
+        eq(Logic.isMuseHost("jahatmuse.ai"), false,
+                "akhiran mirip muse.ai ditolak");
+        eq(Logic.isMuseHost("accounts.google.com"), false,
+                "penyedia login tidak dipasangi hook");
+        eq(Logic.isMuseHost(null), false, "host null ditolak");
+        eq(Logic.isMuseOriginUrl("https://muse.ai/chat/abc"), true,
+                "URL muse.ai https");
+        eq(Logic.isMuseOriginUrl("https://sub.muse.ai/x"), true,
+                "URL subdomain muse.ai https");
+        eq(Logic.isMuseOriginUrl("http://muse.ai/chat"), false,
+                "http polos tidak dipasangi hook");
+        eq(Logic.isMuseOriginUrl("https://jahat.com/?next=muse.ai"), false,
+                "URL asing bermuatan muse.ai ditolak");
+
+        // Pemberitahuan klik: URL persis + masih segar.
+        eq(Logic.clickNoticeMatches("blob:https://muse.ai/x", now,
+                "blob:https://muse.ai/x", now + 500), true,
+                "klik cocok URL dan segar");
+        eq(Logic.clickNoticeMatches("blob:https://muse.ai/x", now,
+                "blob:https://muse.ai/y", now + 500), false,
+                "klik URL beda tidak cocok");
+        eq(Logic.clickNoticeMatches("blob:https://muse.ai/x", now,
+                "blob:https://muse.ai/x",
+                now + Logic.CLICK_NOTICE_WINDOW_MS + 1), false,
+                "klik basi tidak cocok");
+        eq(Logic.clickNoticeMatches(null, now, "blob:x", now), false,
+                "klik null tidak cocok");
+
+        // Nama asli atribut download menang, sanitasi tetap berlaku.
+        eq(Logic.resolveBlobFileName("Laporan Tukang.xlsx", null,
+                "application/vnd.openxmlformats-officedocument"
+                        + ".spreadsheetml.sheet", "unduhan-muse-20261222"),
+                "Laporan Tukang.xlsx", "nama asli xlsx dari klik");
+        eq(Logic.resolveBlobFileName("../../jahat.xlsx", null,
+                "application/octet-stream", "unduhan"),
+                "jahat.xlsx", "nama klik disanitasi anti traversal");
+        eq(Logic.resolveBlobFileName("laporan", null, "application/pdf",
+                "unduhan"), "laporan.pdf",
+                "nama klik tanpa ekstensi dilengkapi mime");
+        eq(Logic.resolveBlobFileName("", "attachment; filename=\"a.xlsx\"",
+                "application/octet-stream", "unduhan"), "a.xlsx",
+                "tanpa nama klik pakai disposition");
+        eq(Logic.resolveBlobFileName(null, null,
+                "application/vnd.openxmlformats-officedocument"
+                        + ".spreadsheetml.sheet", "unduhan-muse-20261222"),
+                "unduhan-muse-20261222.xlsx",
+                "tanpa nama apa pun generik + ekstensi mime");
+        eq(Logic.BLOB_CHUNK_BYTES, 262144, "potongan blob 256 KB");
+        eq(Logic.MAX_BLOB_READ_BYTES, 1024L * 1024 * 1024,
+                "batas baca blob 1 GB");
+
         System.out.println("Tes logika: " + passed + " lulus, " + failed + " gagal");
         if (failed > 0) System.exit(1);
     }

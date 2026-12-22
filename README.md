@@ -10,14 +10,14 @@ dalam aplikasi ke situs resmi [muse.ai](https://muse.ai), setiap akun
 > membuka situs resmi muse.ai di dalam WebView dengan profil sesi terpisah
 > per akun.
 
-**Versi:** 2.7 (versionCode 9) · **Package:** `id.multimuse.app` ·
+**Versi:** 2.9 (versionCode 11) · **Package:** `id.multimuse.app` ·
 **Android:** 7.0+ (minSdk 24, targetSdk 35) · **Lisensi:** MIT
 
 ## Download APK
 
 APK siap install tersedia di halaman
 [**Releases**](https://github.com/JaGir9/Multi-Muse-ai/releases):
-unduh `Multi-Muse-v2.7.apk`, buka berkasnya, lalu install (izinkan
+unduh `Multi-Muse-v2.9.apk`, buka berkasnya, lalu install (izinkan
 "install aplikasi tidak dikenal" bila Android memintanya). Update versi
 berikutnya tinggal install APK rilis terbaru menimpa yang lama — slot dan
 sesi login tetap terbawa, tanpa uninstall.
@@ -61,11 +61,24 @@ manual (sideload), bukan rilis Play Store.
 - **Unduhan tersimpan lokal.** Berkas yang Anda klik untuk diunduh di dalam
   aplikasi (gambar, video, PDF, ZIP, APK, dll.) diunduh di dalam aplikasi
   dengan sesi slot yang aktif dan disimpan ke folder publik
-  **`Download/Multi Muse`** (gambar/video juga muncul di Galeri). Ada
-  dialog konfirmasi nama/jenis/ukuran, notifikasi progres dengan aksi
-  **Buka file**, dan daftar **Unduhan** di tab Monitor. Nama berkas
-  disanitasi dan tidak pernah menimpa berkas lama diam-diam; APK hasil
-  unduhan tidak diinstall otomatis.
+  **`Download/Multi Muse`** (gambar/video juga muncul di Galeri). Folder
+  itu **dibuat otomatis** bila belum ada atau pernah dihapus — pengguna
+  tidak perlu membuat folder manual. Ada dialog konfirmasi
+  nama/jenis/ukuran, notifikasi progres dengan aksi **Buka file**, dan
+  daftar **Unduhan** di tab Monitor. Nama berkas disanitasi dan tidak
+  pernah menimpa berkas lama diam-diam; APK hasil unduhan tidak
+  diinstall otomatis. Berkas yang dibuat halaman sendiri (blob, mis.
+  Excel dari chat) ditangani hook yang dipasang sebelum halaman membuat
+  berkasnya (document-start, hanya origin muse.ai dan subdomain-nya,
+  termasuk subframe): hook menahan salinan Blob sehingga revoke sinkron
+  oleh situs sesaat setelah klik tidak membunuhnya, dan mencatat nama
+  asli dari atribut `download` klik pengguna. Saat tombol unduh diklik,
+  berkas dibaca segera (salinan tertahan di frame asal klik, cadangan
+  salinan tertahan frame utama lalu fetch/XHR) per potongan 256 KB ke
+  cache privat selagi dialog konfirmasi tampil, lalu disimpan setelah
+  pengguna menekan **Unduh**; **Batal** membuang tangkapannya. Bila
+  gagal, pesan menyebut tahap (menangkap dari halaman / menyimpan ke
+  folder) dan kode singkat yang bisa di-screenshot.
 - **Layar akun lega.** Bar atas dan bawah satu baris ramping, mode
   **Layar Penuh** (bar aplikasi dan sistem hilang, pill melayang untuk
   keluar, pilihan diingat), bar bawah sembunyi otomatis saat keyboard
@@ -94,6 +107,12 @@ manual (sideload), bukan rilis Play Store.
   diperingatkan dan tidak membawa cookie.
 - Status "Login" berdasarkan konfirmasi Anda setelah login di dalam
   aplikasi, bukan pembacaan sesi asli oleh aplikasi.
+- Hook unduhan blob hanya dipasang di origin muse.ai dan subdomain-nya.
+  Ia menahan referensi Blob yang dibuat halaman (maks 24, kedaluwarsa
+  30 menit) dan memberi tahu aplikasi frame asal + nama berkas saat Anda
+  mengklik unduh; isi berkas hanya dibaca setelah klik itu, atas
+  permintaan aplikasi bertoken acak untuk URL blob persis yang diklik.
+  Hook tidak membaca token, cookie, atau isi chat.
 - User-agent WebView **tidak dipalsukan**. Tidak ada otomatisasi
   login/pendaftaran, auto-relay antar-akun, proxy per akun, rotate token,
   atau bypass limit/kuota.
@@ -126,7 +145,7 @@ cd Multi-Muse-ai
 ```
 
 Satu-satunya dependensi adalah **AndroidX WebKit 1.12.1** (multi-profile
-WebView). Berkas binernya tidak disimpan di repo: `build.sh` mengunduh AAR
+WebView, document-start script, dan kanal pesan per frame). Berkas binernya tidak disimpan di repo: `build.sh` mengunduh AAR
 resmi dari Google Maven, memverifikasi SHA-256-nya, lalu mengekstrak
 `classes.jar` ke `libs/` (lisensi Apache 2.0 di
 `libs/androidx-webkit-LICENSE.txt`).
@@ -139,15 +158,26 @@ meng-commit keystore Anda** (sudah masuk `.gitignore`).
 ### Tes logika
 
 ```bash
-javac -d /tmp/mm-test src/id/multimuse/app/Logic.java test/LogicTest.java
+javac -d /tmp/mm-test src/id/multimuse/app/Logic.java \
+    src/id/multimuse/app/BlobScripts.java \
+    test/LogicTest.java test/BlobScriptDump.java
 java -cp /tmp/mm-test LogicTest
+java -cp /tmp/mm-test BlobScriptDump /tmp/mm-js
+node --check /tmp/mm-js/hook.js
+node --check /tmp/mm-js/read.js
+node test/blob-hook-node-test.js /tmp/mm-js
 ```
 
-171 tes logika murni: slot tanpa batas dan hanya dibuat setelah login
+256 tes logika murni: slot tanpa batas dan hanya dibuat setelah login
 terkonfirmasi, nama profil per slot, format waktu relatif, unduhan (nama
 berkas, sanitasi anti path-traversal, dedupe, mime), layar penuh/keyboard,
 Ruang Perintah (antrean, progres, ulangi-hanya-yang-gagal, parse `STATUS:`,
-template skill), dan geser urutan profil.
+template skill), geser urutan profil, dan hook blob v2.9 (antrean blob
+tertahan + eviksi/TTL, pemilihan sumber baca, tahap/kode error, origin
+hook, nama asli dari klik). Ditambah 30 tes fungsional Node atas skrip
+hook persis yang disuntikkan (revoke sinkron situs, nama klik, eviksi,
+potongan 256 KB, stop, idempoten). Tes-tes ini tidak membuktikan unduhan
+blob di HP fisik; itu tetap perlu dites manual di perangkat.
 
 ## Struktur proyek
 
@@ -157,12 +187,15 @@ build.sh                     Skrip build manual (unduh dependensi + verifikasi)
 src/id/multimuse/app/
   MainActivity.java          UI utama: tab Akun/Perintah/Monitor/VPN/Atur
   LoginActivity.java         Layar akun WebView, unduhan, layar penuh
+  BlobScripts.java           Skrip hook penahan blob + baca bertoken
   Downloads.java             Mesin unduhan lokal (streaming, MediaStore)
   DownloadFileProvider.java  Provider berkas unduhan (Android lama)
   Logic.java                 Logika murni (diuji unit test)
 res/                         Ikon launcher
 libs/                        Lisensi AndroidX WebKit (jar diunduh saat build)
 test/LogicTest.java          Tes logika (JVM)
+test/BlobScriptDump.java     Tulis skrip JS persis untuk diperiksa
+test/blob-hook-node-test.js  Tes fungsional hook di Node
 CHANGELOG.md                 Riwayat versi
 LICENSE                      MIT
 ```
